@@ -11,14 +11,14 @@ registry; install it from GitHub in your active Julia environment.
 
 ### Released version (recommended)
 
-Use a tagged release for research analyses. The example below installs `v0.1.0`.
+Use a tagged release for research analyses. The example below installs `v0.1.1`.
 To install the latest published release, check the
 [latest release page](https://github.com/oniehuis/JuChrom.jl/releases/latest) and
 use its tag as `rev`:
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com/oniehuis/JuChrom.jl", rev="v0.1.0")
+Pkg.add(url="https://github.com/oniehuis/JuChrom.jl", rev="v0.1.1")
 ```
 
 This selects that release and does not automatically switch to newer releases.
@@ -48,7 +48,7 @@ Keep your analysis project's `Project.toml` and `Manifest.toml` to record its
 package versions and exact source revisions.
 
 Use the [stable documentation](https://oniehuis.github.io/JuChrom.jl/stable/) for
-the latest release, the [v0.1.0 documentation](https://oniehuis.github.io/JuChrom.jl/v0.1.0/)
+the latest release, the [v0.1.1 documentation](https://oniehuis.github.io/JuChrom.jl/v0.1.1/)
 for that specific release, and the [dev documentation](https://oniehuis.github.io/JuChrom.jl/dev/)
 for `main`. Documentation updates appear after a successful deployment.
 
