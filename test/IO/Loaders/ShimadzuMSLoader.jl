@@ -9,24 +9,11 @@ module TestShimadzuMSLoader
 using SHA
 using Test
 using Unitful
-using PyCall
 
 # ── Internal Project Imports ─────────────────────────────────────────────────
 
 using JuChrom
 using JuChrom.InputOutput
-# Ensure the PyCall extension is loaded so ShimadzuMSLoader is available.
-let ext = Base.get_extension(JuChrom, :PyCallExtension)
-    if ext ≡ nothing && isdefined(Base, :retry_load_extensions)
-        Base.retry_load_extensions()
-        ext = Base.get_extension(JuChrom, :PyCallExtension)
-    end
-    if ext ≡ nothing && !isdefined(JuChrom, :ShimadzuMSLoader)
-        @eval JuChrom include(joinpath(dirname(pathof(JuChrom)), "IO", "Loaders", "ShimadzuMSLoader.jl"))
-    end
-    isdefined(JuChrom, :ShimadzuMSLoader) ||
-        error("JuChrom ShimadzuMSLoader could not be loaded; ensure PyCall is available.")
-end
 using JuChrom.ShimadzuMSLoader
 import JuChrom.ShimadzuMSLoader: ShimadzuMSOptions, readbytestring, extractdata, 
     build_mass_scans, readfile, load_mass_spectra, load_tic

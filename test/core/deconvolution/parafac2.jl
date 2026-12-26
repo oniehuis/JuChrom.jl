@@ -1108,6 +1108,27 @@ end
     @test transformednonfinitefit.weights ≡ weights
 
     PARAFAC2_TRANSFORMED_LOSS_PROBE_CALLS[] = 0
+    PARAFAC2_TRANSFORMED_LOSS_PROBE_VALUES[] = [1.0, 1.0 + eps(Float64)]
+    transformedtolfit = JuChrom.parafac2fitstart(
+        Xtransformed,
+        loadings,
+        core,
+        weights,
+        1,
+        0.0,
+        ()
+    )
+
+    @test PARAFAC2_TRANSFORMED_LOSS_PROBE_CALLS[] == 2
+    @test transformedtolfit.converged
+    @test transformedtolfit.stopreason ≡ :tol
+    @test transformedtolfit.iterations == 0
+    @test transformedtolfit.losses == [1.0]
+    @test transformedtolfit.loadings ≡ loadings
+    @test transformedtolfit.core ≡ core
+    @test transformedtolfit.weights ≡ weights
+
+    PARAFAC2_TRANSFORMED_LOSS_PROBE_CALLS[] = 0
     PARAFAC2_TRANSFORMED_LOSS_PROBE_VALUES[] = [1.0, 0.99]
     transformedtoleranceblockfit = JuChrom.parafac2fitstart(
         Xtransformed,

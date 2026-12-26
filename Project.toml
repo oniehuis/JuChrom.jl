@@ -28,12 +28,10 @@ Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 [weakdeps]
 JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
-PyCall = "438e738f-606a-5dbb-bf0a-cddfbfd45ab0"
 
 [extensions]
 JLD2Extension = "JLD2"
 MakieExtension = "Makie"
-PyCallExtension = "PyCall"
 
 [compat]
 BSplineKit = "0.19"
@@ -45,7 +43,6 @@ JLD2 = "0.6"
 JuMP = "1.29"
 Makie = "0.24"
 OSQP = "0.8"
-PyCall = "1.96.4"
 Reexport = "1.2"
 Roots = "2.2, 3"
 SafeTestsets = "0.1"

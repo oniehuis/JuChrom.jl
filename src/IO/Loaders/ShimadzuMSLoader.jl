@@ -8,17 +8,11 @@ module ShimadzuMSLoader
 
 import FileIO: load
 using Unitful
-using PyCall
-
-const olefile = PyNULL()  # shared PyCall handle for the olefile module
-
-function __init__()
-    copy!(olefile, pyimport_conda("olefile", "olefile"))
-end
 
 # ── Internal Project Imports ─────────────────────────────────────────────────
-import JuChrom: ChromScan, MassScan, ChromScanSeries, MassScanSeries
-import JuChrom.InputOutput: FileCorruptionError, FileFormatError, MissingFileError
+import ..JuChrom: ChromScan, MassScan, ChromScanSeries, MassScanSeries
+import ..InputOutput: FileCorruptionError, FileFormatError, MissingFileError
+import ..CompoundFiles: CompoundFile, isolefile, readstream
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
@@ -74,9 +68,6 @@ total ion chromatogram only (`:tic`). This convenience constructor currently use
 `ShimadzuMSv1` reader, but it may select other reader versions automatically in future 
 releases.
 
-This loader is provided by the PyCall extension and depends on the Python `olefile` module. 
-See the Shimadzu section in the documentation for installation and setup steps.
-
 Returns a `ShimadzuMSLoaderSpec` object used for deferred data loading via `load(...)`.
 
 See also [`ShimadzuMSLoaderSpec`](@ref ShimadzuMSLoaderSpec).
@@ -120,18 +111,8 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 
 function readbytestring(file::AbstractString, streamname::Vector{String})
-    # Open the OLE container and pull a raw byte buffer for the requested stream
-    ole::PyObject = olefile.OleFileIO(file)
-    msrawdata::String = try
-        ole.exists(streamname)::Bool || throw(
-            FileFormatError("file does not contain streamname $streamname"))
-        msrawdatastream::PyObject = ole.openstream(streamname)
-        msrawdatastream.read()
-    finally
-        ole.close()
-    end
-    # Transcode the data into a byte string
-    transcode(UInt8, msrawdata)::Base.CodeUnits{UInt8, String}
+    # Shimadzu files are compound (OLE2) files; read the raw bytes of one stream
+    readstream(CompoundFile(file), streamname)
 end
 
 function extractdata(bytesting)
@@ -212,11 +193,11 @@ end
 function readfile(file::AbstractString, mode::Symbol)
     if mode ≡ :ms
         # All supported Shimadzu formats are stored as OLE compound documents
-        olefile.isOleFile(file) || throw(FileFormatError("not an OLE file: $file"))
+        isolefile(file) || throw(FileFormatError("not an OLE file: $file"))
         return load_mass_spectra(file)
     elseif mode ≡ :tic
         # All supported Shimadzu formats are stored as OLE compound documents
-        olefile.isOleFile(file) || throw(FileFormatError("not an OLE file: $file"))
+        isolefile(file) || throw(FileFormatError("not an OLE file: $file"))
         return load_tic(file)
     else
         throw(ArgumentError("Unsupported mode: $mode"))

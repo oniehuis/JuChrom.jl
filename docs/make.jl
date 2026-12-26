@@ -12,22 +12,7 @@ if get(ENV, "CI", "false") == "true"
 end
 
 using Documenter
-using PyCall
 using JuChrom
-Base.retry_load_extensions()
-let ext = Base.get_extension(JuChrom, :PyCallExtension)
-    if ext ≡ nothing
-        @info "PyCallExtension not loaded; forcing load for docs"
-        include(joinpath(@__DIR__, "..", "ext", "PyCallExtension.jl"))
-        ext = PyCallExtension
-    end
-    if !isdefined(JuChrom, :ShimadzuMSLoader)
-        @eval JuChrom const ShimadzuMSLoader = $(ext.ShimadzuMSLoader)
-    end
-end
-if isdefined(JuChrom, :ShimadzuMSLoader)
-    using JuChrom.ShimadzuMSLoader
-end
 
 DocMeta.setdocmeta!(JuChrom, :DocTestSetup, quote
     using JuChrom
@@ -38,7 +23,7 @@ withenv("UNITFUL_FANCY_EXPONENTS" => "false") do
     makedocs(
 	    sitename = "JuChrom.jl",
         format = Documenter.HTML(),
-        modules = isdefined(JuChrom, :ShimadzuMSLoader) ? [JuChrom, JuChrom.ShimadzuMSLoader] : [JuChrom],
+        modules = [JuChrom],
         checkdocs = :exports,
 	    authors = "Oliver Niehuis",
         root = @__DIR__,
@@ -89,6 +74,7 @@ withenv("UNITFUL_FANCY_EXPONENTS" => "false") do
                 ]
 			    ],
             "Internals" => Any[
+                "internals/compoundfiles.md",
                 "internals/deconvolution.md",
                 "internals/transform.md",
                 "internals/utils.md"

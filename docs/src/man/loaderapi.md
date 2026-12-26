@@ -4,13 +4,14 @@ JuChrom ships loader APIs for several chromatographic file formats. Some vendor 
 on reverse-engineered formats, so a given loader may not work with every file or file-set
 version.
 
-The extension system lets JuChrom offer multiple reader implementations side-by-side, so
+The loader modules let JuChrom offer multiple reader implementations side-by-side, so
 different reader versions can be used for different file format versions.
 
-## Loader extensions and specs
+## Loader modules and specs
 
-Loaders live in extension modules so optional dependencies stay opt-in. When an extension is 
-loaded, its loader types and `load` methods become available without changing the core API.
+Each loader lives in its own submodule of JuChrom, such as `JuChrom.ChemStationMSLoader`.
+Loading the submodule with `using` makes its loader types and `load` methods available
+without changing the core API.
 
 Each module defines a loader *spec* type that encodes the reader version in its type 
 parameter `F` (for example, `MassHunterMSLoaderSpec{F}` where `F` is a concrete format type 

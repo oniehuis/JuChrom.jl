@@ -23,8 +23,7 @@ metadata and physical units.
 
 ## Features
 
-- Load Agilent ChemStation MS, MassHunter MS, and FID data, plus Shimadzu MS data
-  through an optional Python extension.
+- Load Agilent ChemStation MS, MassHunter MS, FID, and Shimadzu MS data.
 - Extract total-ion and extracted-ion chromatograms, combine scans into mass
   spectra, and compare spectra using cosine similarity.
 - Prepare data with trimming, m/z and retention binning, normalization, baseline
@@ -127,8 +126,6 @@ inspection and comparison of runs, see
 Replace `path` in the quickstart with the path to your ChemStation `data.ms` file
 or its containing `.D` directory. Other formats use their own loader modules and
 constructors; see the [loader guide](docs/src/man/loaderapi.md).
-The [Shimadzu loader](docs/src/man/shimadzums.md) additionally requires PyCall and
-the Python `olefile` module.
 
 ## Documentation
 
