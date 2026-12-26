@@ -250,6 +250,8 @@ export set_verbosity
 include("IO/Loaders/AgilentFIDLoader.jl")
 include("IO/Loaders/ChemStationMSLoader.jl")
 include("IO/Loaders/MassHunterMSLoader.jl")
+include("IO/CompoundFiles.jl")
+include("IO/Loaders/ShimadzuMSLoader.jl")
 
 # Makie extension
 export massspectrum

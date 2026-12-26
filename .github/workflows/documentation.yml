@@ -25,14 +25,6 @@ jobs:
         with:
           version: '1.12'
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-
-      - name: Install olefile
-        run: python -m pip install --upgrade pip olefile
-
       - name: Cache Julia packages
         uses: julia-actions/cache@v2
       
@@ -44,16 +36,13 @@ jobs:
       #       libxrandr-dev libxinerama-dev libxcursor-dev \
       #       libxi-dev libxext-dev
 
-      - name: Install Julia dependencies (including PyCall)
+      - name: Install Julia dependencies
         shell: julia --color=yes --project=docs {0}
         run: |
           using Pkg
           ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-          ENV["PYTHON"] = Sys.which("python")
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
-          Pkg.build("Conda")
-          Pkg.build("PyCall")
           Pkg.precompile()
         
       - name: Build and deploy
