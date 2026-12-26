@@ -40,12 +40,12 @@ registry; install it from GitHub.
 
 ### Released version (recommended)
 
-Install `v0.1.1`, or replace `rev` with the tag from the
+Install `v0.1.2`, or replace `rev` with the tag from the
 [latest release page](https://github.com/oniehuis/JuChrom.jl/releases/latest):
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com/oniehuis/JuChrom.jl", rev="v0.1.1")
+Pkg.add(url="https://github.com/oniehuis/JuChrom.jl", rev="v0.1.2")
 ```
 
 ### Development version
