@@ -10,6 +10,7 @@ using Unitful
         mz_label_top_padding_factor = 1.5,
         mz_label_color = :black,
         linecolor = :blue,
+        mirror_linecolor = :red,
         linewidth = 1.0,
         intensity_threshold = 0.0,
         autoylimits = true,
@@ -76,6 +77,106 @@ function massspectrum!(
     massspectrum_unitful_vectors!(ax, mzvalues, intensities; kwargs...)
 end
 
+# ── Mirror plots: query above, reference below the m/z axis ─────────────────
+# Two spectra are converted into one stick list, the reference with negated intensities.
+# The conversion runs inside the plot, so Observable spectra and `normalize` stay live.
+
+Makie.used_attributes(::Type{<:MassSpectrum}, ::JuChrom.AbstractMassSpectrum,
+    ::JuChrom.AbstractMassSpectrum) = (:normalize,)
+
+const MirrorSpectrum = Union{JuChrom.AbstractMassSpectrum,
+    Makie.Observables.AbstractObservable{<:JuChrom.AbstractMassSpectrum}}
+
+# Makie fixes a conversion option that is not given at its initial `nothing`, so that it
+# could not be changed on the plot later; these methods always pass `normalize`.
+for f in (:massspectrum, :massspectrum!)
+    @eval begin
+        $f(query::MirrorSpectrum, reference::MirrorSpectrum; normalize=true, kwargs...) =
+            invoke($f, Tuple{Any, Any}, query, reference; normalize=normalize, kwargs...)
+        $f(target, query::MirrorSpectrum, reference::MirrorSpectrum; normalize=true,
+                kwargs...) =
+            invoke($f, Tuple{Any, Any, Any}, target, query, reference;
+                normalize=normalize, kwargs...)
+    end
+end
+
+function Makie.convert_arguments(
+    ::Type{<:MassSpectrum},
+    query::JuChrom.AbstractMassSpectrum,
+    reference::JuChrom.AbstractMassSpectrum;
+    normalize::Bool=true
+)
+    qmz, rmz = massspectrum_mirror_values(query, reference, JuChrom.mzvalues,
+        JuChrom.mzunit, "m/z values")
+    qint, rint = if normalize
+        massspectrum_percent(JuChrom.intensities(query)),
+            massspectrum_percent(JuChrom.intensities(reference))
+    else
+        massspectrum_mirror_values(query, reference, JuChrom.intensities,
+            JuChrom.intensityunit, "intensities")
+    end
+
+    # Untyped, so that switching `normalize` can change the unit: Makie would otherwise
+    # convert raw values into the percent type of a first normalized plot (60 → 6000 %)
+    (vcat(qmz, rmz), Vector{Any}(vcat(qint, -rint)))
+end
+
+# Values of query and reference, the reference in the query's unit
+function massspectrum_mirror_values(query, reference, getter, unitgetter, what)
+    unit = unitgetter(query)
+    isnothing(unit) == isnothing(unitgetter(reference)) || throw(ArgumentError(
+        "query and reference $what must both be unitful or both unitless"))
+    isnothing(unit) && return getter(query), getter(reference)
+
+    getter(query), getter(reference; unit=unit)
+end
+
+# Intensities in percent of the base peak; ratios do not depend on the unit
+massspectrum_percent(values) = massspectrum_relative(Unitful.ustrip.(values)) .* Unitful.percent
+
+# Intensities relative to the base peak (100); all-zero spectra stay zero
+function massspectrum_relative(values)
+    peak = isempty(values) ? 0.0 : Float64(maximum(abs, values))
+    isfinite(peak) && peak > 0 ? 100 .* values ./ peak : float.(values)
+end
+
+# Tick labels without sign, so both halves of a mirror plot read as intensities
+massspectrum_mirror_ticklabels(values) = Makie.get_ticklabels(Makie.automatic, abs.(values))
+
+# Sticks below the axis take `mirror_linecolor`; a color vector is used as given
+function massspectrum_stick_colors(intensities, linecolor, mirror_linecolor)
+    linecolor isa AbstractVector && return linecolor
+    above, below = Makie.to_color(linecolor), Makie.to_color(mirror_linecolor)
+    colors = typeof(above)[]
+    for intensity in intensities
+        color = intensity < 0 ? below : above
+        push!(colors, color, color)
+    end
+
+    colors
+end
+
+# ── Target axis ──────────────────────────────────────────────────────────────
+# Limits and labels belong to the axis the plot is added to, which need not be the
+# current axis.
+
+const MASSSPECTRUM_TARGET_AXIS = Ref{Union{Nothing, Axis}}(nothing)
+
+function Makie.plot!(ax::Axis, ms::MassSpectrum)
+    previous = MASSSPECTRUM_TARGET_AXIS[]
+    MASSSPECTRUM_TARGET_AXIS[] = ax
+    try
+        invoke(Makie.plot!, Tuple{Makie.AbstractAxis, Makie.AbstractPlot}, ax, ms)
+    finally
+        MASSSPECTRUM_TARGET_AXIS[] = previous
+    end
+end
+
+function massspectrum_target_axis()
+    ax = MASSSPECTRUM_TARGET_AXIS[]
+    isnothing(ax) ? current_axis() : ax
+end
+
 function Makie.convert_arguments(
     ::Type{<:MassSpectrum},
     mzvalues::AbstractVector,
@@ -92,7 +193,7 @@ function Makie.convert_arguments(
 end
 
 function Makie.plot!(ms::MassSpectrum)
-    ax = current_axis()
+    ax = massspectrum_target_axis()
 
     Makie.add_input!(ms.attributes, :viewport_obs, ax.scene.viewport)
     Makie.add_input!(ms.attributes, :limits_obs, ax.finallimits)
@@ -112,14 +213,14 @@ function Makie.plot!(ms::MassSpectrum)
         :viewport_obs,
         :limits_obs
     ]
-    output_nodes = [:linesegments, :mz_label_positions, :mz_labels]
+    output_nodes = [:linesegments, :mz_label_positions, :mz_labels, :mz_label_aligns,
+        :mz_label_offsets]
 
     map!(ms.attributes, input_nodes, output_nodes) do mzvalues, intensities, _label_font,
-            _label_fontsize, _label_offset, _label_padding, _label_top_padding_factor,
+            _label_fontsize, label_offset, _label_padding, _label_top_padding_factor,
             _intensity_threshold, show_mz_labels, viewport, limits
-        mz_values, mz_unit = massspectrum_numeric_values(mzvalues)
+        mz_values, _ = massspectrum_numeric_values(mzvalues)
         intensity_values, intensity_unit = massspectrum_numeric_values(intensities)
-        massspectrum_set_axis_labels!(ax, mz_unit, intensity_unit)
         plotlimits = ax.finallimits[]
 
         mz_label_positions, mz_labels = if show_mz_labels
@@ -136,28 +237,68 @@ function Makie.plot!(ms::MassSpectrum)
             (Point2f[], String[])
         end
 
+        # Labels sit above positive sticks and below negative (mirrored) sticks
+        offset = Vec2f(label_offset)
+        below = [position[2] < 0 for position in mz_label_positions]
+        mz_label_aligns = Tuple{Symbol, Symbol}[b ? (:center, :top) : (:center, :bottom)
+            for b in below]
+        mz_label_offsets = Vec2f[b ? Vec2f(offset[1], -offset[2]) : offset for b in below]
+
         linesegments = Point2f[]
         for (mz, intensity) in zip(mz_values, intensity_values)
             push!(linesegments, Point2f(mz, 0.0))
             push!(linesegments, Point2f(mz, intensity))
         end
-        return (linesegments, mz_label_positions, mz_labels)
+        return (linesegments, mz_label_positions, mz_labels, mz_label_aligns,
+            mz_label_offsets)
     end
 
-    linesegments!(ms, ms.linesegments; color=ms.linecolor, linewidth=ms.linewidth)
+    map!(ms.attributes, :intensities, :mirrored) do intensities
+        any(<(0), first(massspectrum_numeric_values(intensities)))
+    end
+    map!(ms.attributes, [:intensities, :linecolor, :mirror_linecolor],
+            :stick_colors) do intensities, linecolor, mirror_linecolor
+        massspectrum_stick_colors(first(massspectrum_numeric_values(intensities)),
+            linecolor, mirror_linecolor)
+    end
+    # Axis labels follow the units of the data, unless set by the user or another plot
+    Makie.Observables.onany(ms, ms.mzvalues, ms.intensities; update=true) do mz, intensities
+        massspectrum_set_axis_labels!(ax, last(massspectrum_numeric_values(mz)),
+            last(massspectrum_numeric_values(intensities)), ms)
+        nothing
+    end
+    # Sticks below the axis get unsigned tick labels, unless the axis has its own format
+    Makie.Observables.on(ms, ms.mirrored; update=true) do mirrored
+        mirrored && ax.ytickformat[] isa Makie.Automatic &&
+            (ax.ytickformat[] = massspectrum_mirror_ticklabels)
+        nothing
+    end
+
+    hlines!(ms, 0.0; color=:black, linewidth=0.75, visible=ms.mirrored)
+    linesegments!(ms, ms.linesegments; color=ms.stick_colors, linewidth=ms.linewidth)
     text!(ms, ms.mz_label_positions;
             text = ms.mz_labels,
             font = ms.mz_label_font,
             fontsize = ms.mz_label_fontsize,
             color = ms.mz_label_color,
-            align = (:center, :bottom),
-            offset = ms.mz_label_offset
+            align = ms.mz_label_aligns,
+            offset = ms.mz_label_offsets
         )
 
     return ms
 end
 
 function massspectrum_register_limit_updates!(ax::Axis, ms::MassSpectrum)
+    # The Y limits depend on the viewport height only. New limits change the width of the
+    # tick labels and thereby the viewport width; reacting to that would let spectra
+    # sharing an axis reset each other's limits without end.
+    viewportheight = Observable(massspectrum_viewport_height(ax.scene.viewport[]))
+    Makie.Observables.on(ms, ax.scene.viewport) do viewport
+        height = massspectrum_viewport_height(viewport)
+        height == viewportheight[] || (viewportheight[] = height)
+        nothing
+    end
+
     Makie.Observables.onany(
         ms,
         ms.mzvalues,
@@ -170,26 +311,25 @@ function massspectrum_register_limit_updates!(ax::Axis, ms::MassSpectrum)
         ms.intensity_threshold,
         ms.autoylimits,
         ms.show_mz_labels,
-        ax.scene.viewport;
+        viewportheight;
         update=true
     ) do mzvalues, intensities, _label_font, _label_fontsize, _label_offset,
             _label_padding, _label_top_padding_factor, _intensity_threshold,
-            autoylimits, _show_mz_labels, viewport
+            autoylimits, _show_mz_labels, _viewportheight
         autoylimits || return nothing
-        mz_values, _mz_unit = massspectrum_numeric_values(mzvalues)
-        intensity_values, intensity_unit = massspectrum_numeric_values(intensities)
-        massspectrum_set_limits!(
-            ax,
-            mz_values,
-            intensity_values,
-            ms,
-            intensity_unit,
-            viewport
-        )
+        massspectrum_set_limits!(ax, ms, ax.scene.viewport[])
         nothing
     end
 
     ms
+end
+
+# Mass spectra of `ax` whose Y range is set automatically, including `ms` while it is
+# being added to the axis
+function massspectrum_autoscaled_plots(ax::Axis, ms::MassSpectrum)
+    plots = MassSpectrum[p for p in ax.scene.plots if p isa MassSpectrum && p.autoylimits[]]
+    any(p -> p === ms, plots) || push!(plots, ms)
+    plots
 end
 
 function calculate_visible_labels(
@@ -202,51 +342,38 @@ function calculate_visible_labels(
     limits
 )
     threshold = massspectrum_threshold_value(ms.intensity_threshold[], intensity_unit)
-    # Calculate label candidates
-    label_candidates = [(mz=mz, intensity=intensity, label=string(mz)) for (mz, intensity) 
-        in zip(mzvalues, intensities) if intensity ≥ threshold]
-    
-    sort!(label_candidates, by=x->x.intensity, rev=true)
+    # Label candidates, largest peaks first; negative intensities are mirrored peaks
+    label_candidates = [(mz=mz, intensity=intensity, label=string(mz)) for (mz, intensity)
+        in zip(mzvalues, intensities) if abs(intensity) ≥ threshold]
+    sort!(label_candidates, by=x -> abs(x.intensity), rev=true)
 
-    # Find non-overlapping labels
     visible_labels = String[]
     visible_positions = Point2f[]
-    occupied_regions = []
-    
-    # Add vertical lines as occupied regions
+
+    # Pixel boxes (x0, x1, y0, y1) already taken: the sticks, then each placed label
+    occupied_regions = NTuple{4, Float64}[]
     for (mz, int) in zip(mzvalues, intensities)
         x0, y0 = data2pixel(ax, viewport, limits, mz, 0)
         x1, y1 = data2pixel(ax, viewport, limits, mz, int)
-        push!(occupied_regions, (x0, x1, y0, y1, :line))
+        push!(occupied_regions, (x0, x1, min(y0, y1), max(y0, y1)))
     end
 
     minint = onepixelhight(viewport, limits)
     for label in label_candidates
-        if label.intensity > minint
-            x0p, x1p, y0p, y1p = covered_pixel_area(ax, ms, viewport, limits, label.label, 
-                label.mz, label.intensity)
-
-            overlaps = any(occupied_regions) do region
-                x0, x1, y0, y1, type = region
-                x_overlap = (x0p ≤ x0 ≤ x1p || x0p ≤ x1 ≤ x1p)
-                
-                if type ≡ :line
-                    x_overlap && (y0 ≤ y0p ≤ y1)  # For lines: label must be within line's Y range
-                else
-                    x_overlap && (y0p ≤ y0 ≤ y1p || y0p ≤ y1 ≤ y1p)  # For labels: normal overlap
-                end
-            end
-            
-            if !overlaps
-                massspectrum_yspan_inside_viewport(y0p, y1p, viewport) || continue
-
-                push!(visible_labels, label.label)
-                push!(visible_positions, Point2f(label.mz, label.intensity))  # Use intensity, not text_y
-                push!(occupied_regions, (x0p, x1p, y0p, y1p, :label))
-            end
+        abs(label.intensity) > minint || continue
+        x0p, x1p, y0p, y1p = covered_pixel_area(ax, ms, viewport, limits, label.label,
+            label.mz, label.intensity)
+        overlaps = any(occupied_regions) do (x0, x1, y0, y1)
+            x0p ≤ x1 && x0 ≤ x1p && y0p ≤ y1 && y0 ≤ y1p
         end
+        overlaps && continue
+        massspectrum_yspan_inside_viewport(y0p, y1p, viewport) || continue
+
+        push!(visible_labels, label.label)
+        push!(visible_positions, Point2f(label.mz, label.intensity))
+        push!(occupied_regions, (x0p, x1p, y0p, y1p))
     end
-    
+
     visible_positions, visible_labels
 end
 
@@ -271,38 +398,45 @@ function covered_pixel_area(ax, ms, viewport, limits, label, x_data, y_data)
     x_pixel, y_pixel = data2pixel(ax, viewport, limits, x_data, y_data)
     x0 = x_pixel + offset[1] - border - width/2
     x1 = x_pixel + offset[1] + border + width/2
-    y0 = y_pixel + offset[2] - border
-    y1 = y_pixel + offset[2] + border + height
+    if y_data ≥ 0  # label above the stick
+        y0 = y_pixel + offset[2] - border
+        y1 = y_pixel + offset[2] + border + height
+    else           # label below a mirrored stick
+        y0 = y_pixel - offset[2] - border - height
+        y1 = y_pixel - offset[2] + border
+    end
     (x0, x1, y0, y1)
 end
 
 onepixelhight(viewport, limits) = limits.widths[2] / viewport.widths[2]
 
-function massspectrum_set_limits!(
-    ax::Axis,
-    mzvalues,
-    intensities,
-    ms,
-    intensity_unit,
-    viewport
-)
-    ymax = massspectrum_ymax(intensities)
-    if ymax ≤ 0
-        ylims!(ax, 0, 1)
-        return ax
+# One Y range for all autoscaled spectra of the axis, so that spectra sharing an axis
+# (overlaid or mirrored) are all visible and do not reset each other's range
+function massspectrum_set_limits!(ax::Axis, ms::MassSpectrum, viewport)
+    top = bottom = 0.0             # data extent above and below zero
+    toproom = bottomroom = 0.0     # label room in pixels above and below the data
+    for p in massspectrum_autoscaled_plots(ax, ms)
+        mzvalues, _ = massspectrum_numeric_values(p.mzvalues[])
+        intensities, intensity_unit = massspectrum_numeric_values(p.intensities[])
+        top = max(top, massspectrum_ymax(intensities))
+        bottom = min(bottom, -massspectrum_ymax(-intensities))
+        toproom = max(toproom,
+            massspectrum_label_headroom_pixels(p, mzvalues, intensities, intensity_unit))
+        bottomroom = max(bottomroom,
+            massspectrum_label_headroom_pixels(p, mzvalues, -intensities, intensity_unit))
     end
-
-    headroompixels = massspectrum_label_headroom_pixels(
-        ms,
-        mzvalues,
-        intensities,
-        intensity_unit
-    )
-    ydatafraction = massspectrum_data_yfraction(viewport, headroompixels)
-    ylimit = ydatafraction > 0 ? ymax / ydatafraction : 1.1 * ymax
-    ylims!(ax, 0, ylimit)
+    ylims!(ax, massspectrum_ylimits(top, bottom, toproom, bottomroom, viewport)...)
 
     ax
+end
+
+# Y limits that show `bottom`…`top` and leave the label room in pixels
+function massspectrum_ylimits(top, bottom, toproom, bottomroom, viewport)
+    top ≤ 0 && bottom ≥ 0 && return (0.0, 1.0)
+    usable = massspectrum_viewport_height(viewport) - toproom - bottomroom
+    usable > 0 || return (1.1 * bottom, 1.1 * top)
+    perpixel = (top - bottom) / usable
+    (bottom - bottomroom * perpixel, top + toproom * perpixel)
 end
 
 function massspectrum_ymax(intensities)
@@ -312,16 +446,10 @@ function massspectrum_ymax(intensities)
     isfinite(ymax) && ymax > 0 ? ymax : 0.0
 end
 
-function massspectrum_data_yfraction(viewport, headroompixels::Real)
+function massspectrum_viewport_height(viewport)
     isnothing(viewport) && return 0.0
     viewportheight = Float64(viewport.widths[2])
-    isfinite(viewportheight) && viewportheight > 0 || return 0.0
-
-    clamp(
-        (viewportheight - max(0.0, Float64(headroompixels))) / viewportheight,
-        0.0,
-        1.0
-    )
+    isfinite(viewportheight) && viewportheight > 0 ? viewportheight : 0.0
 end
 
 function massspectrum_label_headroom_pixels(ms, mzvalues, intensities, intensity_unit)
@@ -359,7 +487,7 @@ function massspectrum_highest_label_index(intensities, threshold)
     bestintensity = -Inf
     for index in eachindex(intensities)
         intensity = intensities[index]
-        intensity ≥ threshold || continue
+        intensity > 0 && intensity ≥ threshold || continue
         intensity > bestintensity || continue
         bestindex = index
         bestintensity = intensity
@@ -438,22 +566,35 @@ function massspectrum_unit_suffix(unit; unitless::Bool=false)
 end
 
 function massspectrum_axis_attributes(mz_unit, intensity_unit)
+    quantity = intensity_unit == Unitful.percent ? "Relative intensity" : "Intensity"
     (
         xlabel="m/z" * massspectrum_unit_suffix(mz_unit),
-        ylabel="Intensity" * massspectrum_unit_suffix(intensity_unit; unitless=true)
+        ylabel=quantity * massspectrum_unit_suffix(intensity_unit; unitless=true)
     )
 end
 
-function massspectrum_set_axis_labels!(ax::Axis, mz_unit, intensity_unit)
+function massspectrum_set_axis_labels!(ax::Axis, mz_unit, intensity_unit, owner=nothing)
     attributes = massspectrum_axis_attributes(mz_unit, intensity_unit)
-    massspectrum_set_axis_label!(ax.xlabel, attributes.xlabel)
-    massspectrum_set_axis_label!(ax.ylabel, attributes.ylabel)
+    massspectrum_set_axis_label!(ax, :xlabel, attributes.xlabel, owner)
+    massspectrum_set_axis_label!(ax, :ylabel, attributes.ylabel, owner)
 
     ax
 end
 
-function massspectrum_set_axis_label!(label, default::AbstractString)
-    isempty(label[]) && (label[] = default)
+# Axis labels set by a plot, with that plot. The plot keeps its labels in step with its
+# units (e.g. when `normalize` changes); labels set by the user or another plot are kept.
+const MASSSPECTRUM_AXIS_LABELS = WeakKeyDict{Axis, Dict{Symbol, Tuple{WeakRef, Any}}}()
+
+function massspectrum_set_axis_label!(ax::Axis, name::Symbol, default::AbstractString,
+        owner=nothing)
+    label = getproperty(ax, name)
+    labels = get!(Dict{Symbol, Tuple{WeakRef, Any}}, MASSSPECTRUM_AXIS_LABELS, ax)
+    setter, text = get(labels, name, (WeakRef(nothing), nothing))
+    owned = !isnothing(owner) && setter.value === owner && isequal(text, label[])
+    if isempty(label[]) || owned
+        label[] == default || (label[] = default)
+        isnothing(owner) || (labels[name] = (WeakRef(owner), default))
+    end
 
     label
 end
