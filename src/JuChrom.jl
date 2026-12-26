@@ -261,35 +261,57 @@ export tictrace!
 """
     massspectrum(mzvalues, intensities; autoylimits=true, show_mz_labels=true, kwargs...)
     massspectrum(spectrum::AbstractMassSpectrum; kwargs...)
+    massspectrum(query::AbstractMassSpectrum, reference::AbstractMassSpectrum;
+                 normalize=true, kwargs...)
 
 Plot a stick mass spectrum with Makie. Load a Makie backend to enable this function.
-Numeric and unitful vectors, and `AbstractMassSpectrum` containers, are supported.
+Numeric and unitful vectors, and `AbstractMassSpectrum` containers, are supported, also
+as Observables for live updates. Negative intensities are drawn below the m/z axis,
+with their mass labels below the sticks, a zero line, and unsigned tick labels.
+
+With two spectra, `massspectrum` draws a mirror plot for comparing spectra: `query`
+above and `reference` below the m/z axis. The mirror plot is one plot with the options
+and live updates of a single spectrum. By default both spectra are scaled so that their
+base peaks are 100 % (`normalize=true`); with `normalize=false` the raw intensities are
+compared, in the units of `query`. The m/z values, and without normalization also the
+intensities, of the two spectra must agree in kind (both unitful or both unitless).
+`linecolor` colors the sticks above the axis and `mirror_linecolor` (default `:red`)
+those below. To name the spectra, use the axis title and subtitle, for example
+`axis=(; title="Sample A", subtitle="Library entry")`; text inside the plot area could
+collide with the mass labels.
 
 By default, `autoylimits=true` fits the Y range to the data with room for mass
 labels, including after data updates and resizing. Set `autoylimits=false` to leave
 Y limits under Makie's ordinary axis controls; for a fixed range, supply
 `axis=(; limits=(nothing, (0, 100)))` or use `ylims!` on the returned axis.
 `show_mz_labels=false` skips mass-label placement and its extra headroom, useful for
-rapidly updated spectra. Both options default to `true` and can be changed on an
-existing plot. These options do not normalize or otherwise modify the input data.
+rapidly updated spectra. Spectra sharing an axis share one automatic Y range, so
+overlaid spectra stay fully visible.
 
-Use `figure=(; ...)` and `axis=(; ...)` to configure the figure and axis. Plot styles
-include `linecolor`, `linewidth`, `intensity_threshold` (the label threshold), and
-the `mz_label_*` attributes.
+Plot options can be changed on the returned plot, for example `plot.normalize = false`
+or `plot.mz_label_fontsize = 12`, or passed as Observables. Axis labels follow the units
+of the data unless set by the caller. Use `figure=(; ...)` and `axis=(; ...)` to
+configure the figure and axis. Plot styles include `linecolor`, `mirror_linecolor`,
+`linewidth`, `intensity_threshold` (the label threshold), and the `mz_label_*`
+attributes.
 """
 function massspectrum end
 
 """
     massspectrum!(axis, mzvalues, intensities; kwargs...)
     massspectrum!(axis, spectrum::AbstractMassSpectrum; kwargs...)
+    massspectrum!(axis, query::AbstractMassSpectrum, reference::AbstractMassSpectrum;
+                  kwargs...)
 
-Add a mass spectrum to an existing Makie axis. Supports the plot options of
-[`massspectrum`](@ref), including `autoylimits=false` to preserve manual Y limits.
+Add a mass spectrum, or a mirror plot of two spectra, to an existing Makie axis.
+Supports the plot options of [`massspectrum`](@ref), including `autoylimits=false` to
+preserve manual Y limits. Axis labels and tick formats already set on `axis` are kept.
 
-To replace numeric m/z and intensity vectors together, including with a different
-length, use `Makie.update!(plot; arg1=new_mzvalues, arg2=new_intensities)` on the
-returned plot. Updating both arguments together avoids an intermediate mismatched
-pair of vectors.
+To replace the data, update the Observables passed in, or use
+`Makie.update!(plot; arg1=new_mzvalues, arg2=new_intensities)` on the returned plot
+(for a mirror plot `arg1=new_query, arg2=new_reference`). Updating both arguments
+together avoids an intermediate mismatched pair, for example of vectors with different
+lengths.
 """
 function massspectrum! end
 function tictrace end

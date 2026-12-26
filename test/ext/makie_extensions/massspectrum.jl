@@ -352,4 +352,193 @@ end
     @test occursin("pA", plt.axis.ylabel[])
 end
 
+@testset "massspectrum plots sharing an axis share the Y range" begin
+    mz = [43.0, 57.0, 71.0, 85.0]
+    for (a, b) in (([60.0, 100.0, 50.0, 20.0], [50.0, 90.0, 40.0, 10.0]),     # same scale
+                   ([60.0, 100.0, 50.0, 20.0], [500.0, 5000.0, 400.0, 50.0]),  # 50× larger
+                   ([60.0, 100.0, 50.0, 20.0], [-50.0, -90.0, -40.0, -10.0]))  # mirrored
+        fig = Figure(size=(500, 300))
+        ax = Axis(fig[1, 1])
+        p1 = massspectrum!(ax, mz, a)
+        p2 = massspectrum!(ax, mz, b)                  # used to overflow the stack
+        lo, hi = ax.finallimits[].origin[2], ax.finallimits[].origin[2] + ax.finallimits[].widths[2]
+        @test hi > max(maximum(a), maximum(b))         # tallest stick plus label room
+        @test lo ≤ min(0, minimum(b))
+        @test !isempty(p1.mz_labels[]) && !isempty(p2.mz_labels[])
+        # width changes do not move the Y range; height changes do
+        resize!(fig, 700, 300)
+        @test ax.finallimits[].origin[2] + ax.finallimits[].widths[2] ≈ hi
+        resize!(fig, 700, 500)
+        @test !(ax.finallimits[].origin[2] + ax.finallimits[].widths[2] ≈ hi)
+    end
+end
+
+@testset "massspectrum negative intensities are drawn below the axis" begin
+    mz = [50.0, 75.0]
+    plt = massspectrum(mz, [-1.0, -4.0]; mz_label_offset=(0, 6))
+    limits = plt.axis.finallimits[]
+    @test limits.origin[2] < -4
+    @test limits.origin[2] + limits.widths[2] ≈ 0 atol = 1e-6
+    @test last.(plt.plot.linesegments[][2:2:end]) == [-1, -4]
+    @test plt.plot.mz_label_aligns[] == fill((:center, :top), length(plt.plot.mz_labels[]))
+    @test all(o -> o == Vec2f(0, -6), plt.plot.mz_label_offsets[])
+
+    above = massspectrum(mz, [1.0, 4.0])
+    @test all(==((:center, :bottom)), above.plot.mz_label_aligns[])
+end
+
+@testset "massspectrum mirror plot" begin
+    mz = [43.0, 57.0, 71.0, 296.0]
+    query = MassSpectrum(mz, [60.0, 120.0, 55.0, 1.2])
+    reference = MassSpectrum(mz, [5500.0, 10000.0, 6000.0, 40.0])
+    m = massspectrum(query, reference; figure=(; size=(700, 400)),
+        axis=(; title="sample", subtitle="library"))
+    @test m isa Makie.FigureAxisPlot
+    fig, ax, p = m
+    heights = last.(p.linesegments[][2:2:end])
+    @test heights[1:4] ≈ [50, 100, 55 / 1.2, 1]                  # base peak scaled to 100
+    @test heights[5:8] ≈ [-55, -100, -60, -0.4]                   # drawn below the axis
+    @test p.stick_colors[][1:8] == fill(Makie.to_color(:blue), 8)
+    @test p.stick_colors[][9:16] == fill(Makie.to_color(:red), 8)
+    limits = ax.finallimits[]
+    @test limits.origin[2] < -100
+    @test limits.origin[2] + limits.widths[2] > 100
+    @test ax.ylabel[] == "Relative intensity [%]"
+    @test ax.xlabel[] == "m/z"
+    @test ax.ytickformat[]([-100.0, -50.0, 0.0, 50.0]) == ["100", "50", "0", "50"]
+    @test ax.title[] == "sample" && ax.subtitle[] == "library"
+    @test !any(q -> q isa Makie.Text, ax.scene.plots)              # no text outside the plot
+    @test only(c for c in p.plots if c isa Makie.HLines).visible[]  # zero line
+    below = [position[2] < 0 for position in p.mz_label_positions[]]
+    @test any(below) && any(!, below)
+    @test p.mz_label_aligns[][below] == fill((:center, :top), count(below))
+
+    # mutating form keeps the caller's axis settings; colors and plot options pass through
+    fig = Figure()
+    ax = Axis(fig[1, 1]; ylabel="Abundance", ytickformat=v -> string.(v))
+    plot = massspectrum!(ax, query, reference; linecolor=:black, mirror_linecolor=:gray,
+        show_mz_labels=false)
+    @test plot isa Makie.Plot
+    @test ax.ylabel[] == "Abundance"
+    @test ax.ytickformat[]([-1.0]) == ["-1.0"]
+    @test unique(plot.stick_colors[]) == Makie.to_color.([:black, :gray])
+    @test isempty(plot.mz_labels[])
+
+    # into the current axis and into a grid position
+    current = massspectrum!(query, reference)
+    @test current.mzvalues[] == vcat(mz, mz)
+    ax2, positioned = massspectrum(fig[2, 1], query, reference; normalize=false)
+    @test maximum(last.(positioned.linesegments[])) ≈ 120
+
+    # without normalization, intensities are compared in the query's units
+    q = MassSpectrum([50.0, 60.0]u"Th", [2.0, 4.0]u"pA")
+    r = MassSpectrum([50.0, 60.0]u"Th", [0.001, 0.003]u"nA")
+    raw = massspectrum(q, r; normalize=false, intensity_threshold=1.0u"pA")
+    @test last.(raw.plot.linesegments[][2:2:end]) ≈ [2, 4, -1, -3]
+    @test raw.axis.ylabel[] == "Intensity [pA]"
+    @test raw.axis.xlabel[] == "m/z [Th]"
+    unitless = massspectrum(MassSpectrum([50.0], [2.0]), MassSpectrum([50.0], [3.0]);
+        normalize=false)
+    @test last.(unitless.plot.linesegments[]) ≈ [0, 2, 0, -3]
+    @test unitless.axis.ylabel[] == "Intensity [unitless]"
+    # normalized spectra may differ in intensity units, not in m/z units
+    mixed = massspectrum(q, MassSpectrum([50.0, 60.0]u"Th", [1.0, 2.0]))
+    @test last.(mixed.plot.linesegments[][2:2:end]) ≈ [50, 100, -50, -100]
+
+    @test_throws ArgumentError massspectrum(q, MassSpectrum([50.0, 60.0], [1.0, 2.0]u"pA"))
+    @test_throws ArgumentError massspectrum(q, MassSpectrum([50.0, 60.0]u"Th", [1.0, 2.0]);
+        normalize=false)
+end
+
+@testset "massspectrum mirror plot updates live" begin
+    mz = [43.0, 57.0, 71.0]
+    query = Observable(MassSpectrum(mz, [60.0, 120.0, 30.0]))
+    reference = Observable(MassSpectrum(mz, [50.0, 100.0, 40.0]))
+    fig = Figure(size=(600, 400))
+    ax = Axis(fig[1, 1])
+    plot = massspectrum!(ax, query, reference)
+    @test last.(plot.linesegments[][2:2:end]) ≈ [50, 100, 25, -50, -100, -40]
+
+    # a new library hit, with other ions, replaces the lower half
+    reference[] = MassSpectrum([41.0, 55.0, 69.0, 83.0], [100.0, 80.0, 30.0, 5.0])
+    @test plot.mzvalues[] == [mz; 41.0; 55.0; 69.0; 83.0]
+    @test last.(plot.linesegments[][2:2:end]) ≈ [50, 100, 25, -100, -80, -30, -5]
+    @test "83.0" in plot.mz_labels[] || "69.0" in plot.mz_labels[]
+    query[] = MassSpectrum([43.0], [7.0])
+    @test last.(plot.linesegments[][2:2:end]) ≈ [100, -100, -80, -30, -5]
+
+    # normalization can be switched on the plot; the Y range and the label follow
+    plot.normalize = false
+    @test last.(plot.linesegments[][2:2:end]) ≈ [7, -100, -80, -30, -5]
+    @test ax.ylabel[] == "Intensity [unitless]"
+    plot.normalize = true
+    @test ax.ylabel[] == "Relative intensity [%]"
+    Makie.update!(plot; arg1=MassSpectrum([50.0], [1.0]u"pA"),
+        arg2=MassSpectrum([50.0], [2.0]u"nA"), normalize=false)
+    @test last.(plot.linesegments[][2:2:end]) ≈ [1, -2000]
+    @test ax.ylabel[] == "Intensity [pA]"
+    @test ax.finallimits[].origin[2] < -2000
+
+    # an Observable option, and styles changed on the plot
+    normalize = Observable(true)
+    other = massspectrum!(Axis(fig[2, 1]), MassSpectrum(mz, [1.0, 2.0, 4.0]),
+        MassSpectrum(mz, [4.0, 2.0, 1.0]); normalize=normalize)
+    normalize[] = false
+    @test last.(other.linesegments[][2:2:end]) ≈ [1, 2, 4, -4, -2, -1]
+    other.mirror_linecolor = :green
+    @test last(other.stick_colors[]) == Makie.to_color(:green)
+end
+
+@testset "massspectrum uses the axis it is added to" begin
+    fig = Figure()
+    first_ax = Axis(fig[1, 1])
+    second_ax = Axis(fig[2, 1])                       # the current axis
+    massspectrum!(first_ax, [50.0, 60.0], [10.0, 100.0])
+    @test first_ax.xlabel[] == "m/z"
+    @test isempty(second_ax.xlabel[])
+    @test maximum(first_ax.finallimits[])[2] > 100
+    @test current_axis() === second_ax
+    ext = Base.get_extension(JuChrom, :MakieExtension)
+    @test ext.massspectrum_target_axis() === second_ax  # outside plotting: current axis
+end
+
+@testset "massspectrum mirror and limit helpers" begin
+    ext = Base.get_extension(JuChrom, :MakieExtension)
+    @test ext.massspectrum_relative([2.0, -4.0]) == [50.0, -100.0]
+    @test ext.massspectrum_relative([0.0, 0.0]) == [0.0, 0.0]
+    @test ext.massspectrum_relative(Float64[]) == Float64[]
+    @test ext.massspectrum_relative([1, NaN]) isa Vector{Float64}
+    @test ext.massspectrum_percent([1.0, 4.0]u"pA") == [25.0, 100.0]u"percent"
+    @test ext.massspectrum_axis_attributes(nothing, u"percent").ylabel ==
+        "Relative intensity [%]"
+    red, blue = Makie.to_color(:red), Makie.to_color(:blue)
+    @test ext.massspectrum_stick_colors([1.0, -1.0], :blue, :red) == [blue, blue, red, red]
+    @test ext.massspectrum_stick_colors([1.0], [:green, :green], :red) == [:green, :green]
+
+    # labels set by a plot follow that plot only; user labels stay
+    fig = Figure()
+    ax = Axis(fig[1, 1])
+    owner, other = Ref(1), Ref(2)
+    ext.massspectrum_set_axis_label!(ax, :ylabel, "Intensity [pA]", owner)
+    ext.massspectrum_set_axis_label!(ax, :ylabel, "Intensity [nA]", other)
+    @test ax.ylabel[] == "Intensity [pA]"
+    ext.massspectrum_set_axis_label!(ax, :ylabel, "Intensity [nA]", owner)
+    @test ax.ylabel[] == "Intensity [nA]"
+    ax.ylabel[] = "Signal"
+    ext.massspectrum_set_axis_label!(ax, :ylabel, "Intensity [pA]", owner)
+    @test ax.ylabel[] == "Signal"
+
+    viewport = Rect2f(0, 0, 400, 200)
+    @test ext.massspectrum_ylimits(0.0, 0.0, 10.0, 10.0, viewport) == (0.0, 1.0)
+    lo, hi = ext.massspectrum_ylimits(100.0, -50.0, 20.0, 30.0, viewport)
+    perpixel = 150 / 150
+    @test lo ≈ -50 - 30perpixel && hi ≈ 100 + 20perpixel
+    # no room left for the data: 10 % margins instead
+    @test all(ext.massspectrum_ylimits(100.0, -50.0, 150.0, 60.0, viewport) .≈ (-55.0, 110.0))
+    @test all(ext.massspectrum_ylimits(100.0, 0.0, 10.0, 0.0, nothing) .≈ (0.0, 110.0))
+    @test ext.massspectrum_viewport_height(nothing) == 0
+    @test ext.massspectrum_viewport_height(Rect2f(0, 0, 10, NaN)) == 0
+    @test ext.massspectrum_viewport_height(viewport) == 200
+end
+
 end  # module

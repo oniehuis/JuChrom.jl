@@ -9,6 +9,8 @@ backend, for example `CairoMakie` or `GLMakie`, before plotting.
 mass labels. For live updates with manual limits, set `autoylimits=false`; use
 `show_mz_labels=false` to skip label placement. See [Plotting spectra](massspectra.md#Plotting-spectra)
 for an example that replaces both data vectors together while keeping the Y range fixed.
+Given two spectra, `massspectrum` draws a mirror plot, one spectrum above and one below
+the m/z axis; see [Comparing two spectra](massspectra.md#Comparing-two-spectra).
 
 ## TIC traces
 
