@@ -137,6 +137,9 @@ end
 @safetestset "IO/InputOutput" begin
     include("IO/inputoutput.jl")
 end
+@safetestset "IO/CompoundFiles" begin
+    include("IO/compoundfiles.jl")
+end
 @safetestset "IO/Loaders/AgilentFIDLoader" begin
     include("IO/Loaders/AgilentFIDLoader.jl")
 end
@@ -146,12 +149,8 @@ end
 @safetestset "IO/Loaders/MassHunterMSLoader" begin
     include("IO/Loaders/MassHunterMSLoader.jl")
 end
-if Base.find_package("PyCall") ≢ nothing
-    @safetestset "IO/Loaders/ShimadzuMSLoader" begin
-        include("IO/Loaders/ShimadzuMSLoader.jl")
-    end
-else
-    @info "Skipping ShimadzuMSLoader tests because PyCall is not available."
+@safetestset "IO/Loaders/ShimadzuMSLoader" begin
+    include("IO/Loaders/ShimadzuMSLoader.jl")
 end
 
 # Extensions

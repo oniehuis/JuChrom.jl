@@ -35,15 +35,6 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
 
-      - name: Set up Python
-        id: setup-python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-
-      - name: Install olefile
-        run: python -m pip install --upgrade pip olefile
-      
       - name: Cache Julia packages
         uses: julia-actions/cache@v2
 
@@ -62,17 +53,11 @@ jobs:
         run: |
           using Pkg;
           ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-          ENV["PYTHON"] = Sys.which("python")
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
-          Pkg.add("PyCall")
-          Pkg.build("Conda")
-          Pkg.build("PyCall")
           Pkg.precompile()
 
       - name: Run unit tests and collect coverage
-        env:
-          PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: >
           DISPLAY=:0 xvfb-run -s '-screen 0 1024x768x24' 
           julia --color=yes --project=test -e 'using Pkg; Pkg.test("JuChrom", coverage=true, julia_args=["--threads=2"])'
