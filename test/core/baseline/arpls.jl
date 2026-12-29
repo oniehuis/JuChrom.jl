@@ -166,6 +166,55 @@ end
     @test_throws ArgumentError arpls(y; variancefloor=-1e-12)
 end
 
+@testset "arpls(::AbstractVector; positions=...)" begin
+    Random.seed!(124)
+    n = 180
+    spacings = range(0.3, 1.0; length=n - 1)
+    x = [2.0; 2.0 .+ cumsum(spacings)]
+
+    penalty = JuChrom.arplspenalty(x)
+    quadratic = x .^ 2
+    @test penalty * (3.0 .+ 0.5 .* x) ≈ zeros(n) atol=1e-9
+    @test dot(quadratic, penalty * quadratic) ≈ 4 * (n - 2) rtol=1e-9
+    @test JuChrom.arplspenalty(0.25 .* (0:(n - 1))) ≈ JuChrom.arplspenalty(n) ./ 0.25^4
+    @test JuChrom.arplspenalty(1:n) ≈ JuChrom.arplspenalty(n)
+
+    btrue = @. 0.2 + 0.01 * x
+    y = copy(btrue)
+    @. y += 1.4 * exp(-((x - 40.0)^2) / (2 * 1.5^2))
+    @. y += 0.8 * exp(-((x - 95.0)^2) / (2 * 3.0^2))
+    y .+= 0.002 .* randn(n)
+
+    h = 0.25
+    bindex = arpls(y; λ=1e5, ratio=1e-6, maxiter=500)
+    @test arpls(y; λ=1e5 * h^4, ratio=1e-6, maxiter=500,
+                positions=7.0 .+ h .* (0:(n - 1))) ≈ bindex rtol=1e-6
+    @test arpls(y; λ=1e5, ratio=1e-6, maxiter=500, positions=1:n) ≈ bindex rtol=1e-6
+    @test arpls(y; λ=1e5, ratio=1e-6, maxiter=500, positions=nothing) == bindex
+
+    meanspacing = (last(x) - first(x)) / (n - 1)
+    bstiffindex = arpls(y; λ=1e10, ratio=1e-6, maxiter=500)
+    bstiffpositions = arpls(y; λ=1e10 * meanspacing^4, ratio=1e-6, maxiter=500,
+                            positions=x)
+    @test maximum(abs, bstiffpositions - btrue) <
+          maximum(abs, bstiffindex - btrue) / 5
+
+    variances = @. 0.2 + 0.8 * (1 + sin(2π * x / last(x)))^2
+    bvar = arpls(y; λ=1e5 * meanspacing^4, ratio=1e-6, maxiter=500,
+                 positions=x, variances=variances)
+    bvar_scaled = arpls(y; λ=1e5 * meanspacing^4, ratio=1e-6, maxiter=500,
+                        positions=x, variances=1e6 .* variances)
+    @test all(isfinite, bvar)
+    @test bvar_scaled ≈ bvar rtol=1e-8 atol=1e-8
+
+    @test_throws ArgumentError arpls(y; positions=x[1:(n - 1)])
+    @test_throws ArgumentError arpls(y; positions=[x[1:(n - 1)]; NaN])
+    @test_throws ArgumentError arpls(y; positions=[x[1]; x[1:(n - 1)]])
+    @test_throws ArgumentError arpls(y; positions=reverse(x))
+    @test_throws ArgumentError arpls(y; positions=fill("a", n))
+    @test_throws ArgumentError arpls(y; positions=reshape(x, n, 1))
+end
+
 @testset "arpls(::MassScanMatrix; ...)" begin
     Random.seed!(122)
     n_scans = 70
@@ -233,6 +282,17 @@ end
     @test all(≥(0), JuChrom.rawintensities(bmsmneg))
     @test_throws ArgumentError arpls(msm; variances=ones(n_scans - 1, n_mzs))
     @test_throws ArgumentError arpls(msm; variances=ones(n_scans))
+
+    bmsm_retention = arpls(msm; λ=0.5, ratio=1e-6, maxiter=500, spacing=:retention)
+    expected_retention = reduce(hcat, [arpls(@view(ints[:, j]); λ=0.5, ratio=1e-6,
+                                             maxiter=500, positions=ret)
+                                       for j in axes(ints, 2)])
+    @test JuChrom.rawintensities(bmsm_retention) ≈ expected_retention
+    @test JuChrom.rawintensities(
+        arpls(msm; λ=5e4, ratio=1e-6, maxiter=500, spacing=:index)) ==
+        JuChrom.rawintensities(bmsm)
+    @test norm(JuChrom.rawintensities(bmsm_retention) - JuChrom.rawintensities(bmsm)) > 0
+    @test_throws ArgumentError arpls(msm; spacing=:time)
 end
 
 @testset "arpls(::AbstractVarianceMassScanMatrix; ...)" begin
@@ -261,6 +321,10 @@ end
     @test rawmzvalues(baseline) == rawmzvalues(msm)
     @test baseline.sample == msm.sample
     @test isempty(extras(baseline))
+    @test rawintensities(arpls(vmsm; λ=1.0, ratio=1e-6, maxiter=500,
+                               spacing=:retention)) ≈
+          rawintensities(arpls(msm; λ=1.0, ratio=1e-6, maxiter=500,
+                               variances=rawvariances(vmsm), spacing=:retention))
     @test_throws ArgumentError arpls(vmsm; variances=ones(size(ints)))
 end
 
