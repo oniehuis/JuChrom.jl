@@ -14,7 +14,7 @@ rawoverlapmin
 rawoverlapmax
 overlapmin
 overlapmax
-binretentions(::AbstractVarianceMassScanMatrix, ::RetentionGrid, ::Union{AbstractVector{<:Real}, Real})
+binretentions(::AbstractVarianceMassScanMatrix, ::RetentionGrid, ::Union{Real, AbstractVector{<:Real}, AbstractMatrix{<:Real}})
 densestgrid(::AbstractVector{<:AbstractMassScanMatrix})
 densestgrid(::AbstractDict{<:Any,<:AbstractMassScanMatrix})
 ```

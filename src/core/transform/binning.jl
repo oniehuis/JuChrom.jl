@@ -1,13 +1,17 @@
 # ── binretentions ─────────────────────────────────────────────────────────────────────────
 
-function _binretention_trace(
+# Inverse-variance weighted means of one trace in the bins and their variances. `rho` is the
+# lag-1 correlation of the noise of consecutive scans: one value, or one per scan (entry k for
+# scans k and k + 1). Per bin with weights w = 1/v and W = Σw:
+#     var = 1/W + 2 Σ ρ_k / (W² sqrt(v_k v_{k+1})),
+# the sum over pairs of consecutive scans in the bin.
+function binretentiontrace(
     retentions::AbstractVector{<:Number},
     intensities::AbstractVector{<:Number},
     bin_edges::AbstractVector{<:Number},
     variances::AbstractVector{<:Number};
     zero_threshold::Number=1e-8,
-    rho_lag1::Real=0.0,
-    rho_max::Real=0.8)
+    rho::Union{Real, AbstractVector{<:Real}}=0.0)
 
     # Sanity checks: make sure all arrays exist and align before any computation.
     isempty(retentions) && throw(ArgumentError("retentions empty"))
@@ -19,6 +23,9 @@ function _binretention_trace(
         ArgumentError("retentions and intensities must have same length"))
     length(retentions) == length(variances)   || throw(
         ArgumentError("retentions and variances must have same length"))
+    rho isa AbstractVector && length(rho) != length(retentions) && throw(
+        ArgumentError("rho must have one value per scan"))
+    validatebinningrho(rho)
 
     any(v -> v < zero(v), variances) && throw(ArgumentError("All variances must be ≥ 0"))
 
@@ -89,13 +96,16 @@ function _binretention_trace(
         bin_centers[j] = (bin_edges[j] + bin_edges[j+1]) / 2
     end
 
-    # Weighted accumulators implement Σ wᵢ yᵢ / Σ wᵢ, plus counts for variance inflation.
+    # Weighted accumulators implement Σ wᵢ yᵢ / Σ wᵢ, plus the correlation terms of
+    # consecutive scans in the same bin.
     weighted_sum = Vector{term_type}(undef, n_bins)
     weight_sum = Vector{weight_type}(undef, n_bins)
+    link_sum = Vector{weight_type}(undef, n_bins)
     point_count = Vector{Int}(undef, n_bins)
     @inbounds for j in 1:n_bins
         weighted_sum[j] = zero(term_type)
         weight_sum[j] = zero(weight_type)
+        link_sum[j] = zero(weight_type)
         point_count[j] = 0
     end
 
@@ -103,13 +113,17 @@ function _binretention_trace(
     bin_indices = searchsortedlast.(Base.RefValue(bin_edges), retentions)
 
     # Sweep all observations once, accumulating weighted moments per bin.
+    previous_bin = 0
+    previous_variance = v₁_promoted
     @inbounds for k in eachindex(retentions)
         intensity = intensities[k]
 
         variance = variances[k]
         b = bin_indices[k]
-        (1 ≤ b ≤ n_bins) || continue
-        retentions[k] > bin_edges[end] && continue
+        if !(1 ≤ b ≤ n_bins) || retentions[k] > bin_edges[end]
+            previous_bin = 0
+            continue
+        end
 
         # Clamp tiny variances before inverting to avoid runaway weights.
         v_clamped = variance < zero_threshold ? zero_threshold : variance
@@ -122,6 +136,12 @@ function _binretention_trace(
         weighted_sum[b] += w * intensity_f
         weight_sum[b] += w
         point_count[b] += 1
+        if previous_bin == b
+            ρ = rho isa AbstractVector ? rho[k - 1] : rho
+            link_sum[b] += float(ρ) / sqrt(previous_variance * v_clamped_f)
+        end
+        previous_bin = b
+        previous_variance = v_clamped_f
     end
 
     avg_intensities = Vector{avg_type}(undef, n_bins)
@@ -131,16 +151,9 @@ function _binretention_trace(
     @inbounds for j in 1:n_bins
         if point_count[j] > 0 && !iszero(weight_sum[j])
             avg_intensities[j] = (weighted_sum[j] / weight_sum[j]) :: avg_type
-            # base (iid) variance of weighted mean
-            vbar = inv(weight_sum[j]) :: var_type
-
-            # Apply a variance inflation factor (VIF) to account for serial correlation.
-            nbin = point_count[j]
-            # ρp = rho_lag1 < 0 ? 0.0 : min(rho_lag1, rho_max)
-            VIF = vif(float(rho_lag1), nbin; ρmax=rho_max, nonnegative=true, nmin=1)
-            #F  = 1 + 2*ρp*(nbin - 1)/nbin
-            #bin_variances[j] = vbar * F
-            bin_variances[j] = vbar * VIF
+            # variance of the weighted mean with the correlation of consecutive scans
+            W = weight_sum[j]
+            bin_variances[j] = (inv(W) + 2 * link_sum[j] / (W * W)) :: var_type
         else
             avg_intensities[j] = zero(avg_type)
             if var_type <: Unitful.AbstractQuantity
@@ -151,11 +164,19 @@ function _binretention_trace(
         end
     end
 
-    # Return midpoints, inverse-variance means, and inflated variance estimates.
+    # Return midpoints, inverse-variance means, and variance estimates.
     bin_centers, avg_intensities, bin_variances
 end
 
-function _validate_retention_grid(msm::AbstractMassScanMatrix, rgrid::RetentionGrid)
+# A lag-1 correlation that reaches only the next scan lies in [-1/2, 1/2].
+function validatebinningrho(rho)
+    all(value -> isfinite(value) && abs(value) ≤ 0.5, rho) || throw(ArgumentError(
+        "rho must be finite and lie in [-1/2, 1/2], the range possible for a correlation " *
+        "that reaches only the next scan"))
+    nothing
+end
+
+function validateretentiongrid(msm::AbstractMassScanMatrix, rgrid::RetentionGrid)
     data_unit = retentionunit(msm)
     grid_unit = retentionunit(rgrid)
 
@@ -175,15 +196,14 @@ function _validate_retention_grid(msm::AbstractMassScanMatrix, rgrid::RetentionG
     nothing
 end
 
-function _binretentions_with_grid(
+function binretentionswithgrid(
     vmsm::AbstractVarianceMassScanMatrix,
     rgrid::RetentionGrid,
-    rho_lag1::Union{AbstractVector{<:Real}, Real};
-    zero_threshold::Number=1e-8,
-    rho_max::Real=0.8)
+    rho::Union{Real, AbstractVector{<:Real}, AbstractMatrix{<:Real}};
+    zero_threshold::Number=1e-8)
 
     msm = parent(vmsm)
-    _validate_retention_grid(msm, rgrid)
+    validateretentiongrid(msm, rgrid)
 
     grid_unit = retentionunit(rgrid)
     rets = isnothing(grid_unit) ? rawretentions(msm) : rawretentions(msm; unit=grid_unit)
@@ -218,9 +238,16 @@ function _binretentions_with_grid(
             "zero_threshold has units but input matrix intensities are unitless"))
     end
 
-    rhos = rho_lag1 isa AbstractVector ? rho_lag1 : fill(rho_lag1, n_mz)
-    length(rhos) == n_mz || throw(ArgumentError(
-        "rho_lag1 length $(length(rhos)) ≠ n_mz $n_mz"))
+    if rho isa AbstractMatrix
+        size(rho) == (n_scans, n_mz) || throw(ArgumentError(
+            "rho size $(size(rho)) ≠ ($(n_scans), $(n_mz))"))
+    elseif rho isa AbstractVector
+        length(rho) == n_mz || throw(ArgumentError(
+            "rho length $(length(rho)) ≠ n_mz $n_mz"))
+    end
+    validatebinningrho(rho)
+    columnrho(col) = rho isa AbstractMatrix ? (@view rho[:, col]) :
+        rho isa AbstractVector ? rho[col] : rho
 
     function prepare_variance_column(col_view)
         first_val = col_view[1]
@@ -242,9 +269,9 @@ function _binretentions_with_grid(
     first_ints_view = @view ints[:, 1]
     first_vars = prepare_variance_column(@view vars_in[:, 1])
     first_ints_for_trace = attach_intensity_units(first_ints_view)
-    bin_centers, first_bin_ints, first_bin_vars = _binretention_trace(
+    bin_centers, first_bin_ints, first_bin_vars = binretentiontrace(
         rets, first_ints_for_trace, bin_edges, first_vars;
-        zero_threshold=zero_threshold_eff, rho_lag1=rhos[1], rho_max=rho_max)
+        zero_threshold=zero_threshold_eff, rho=columnrho(1))
 
     n_bins = length(bin_centers)
     raw_first_bin_ints = strip_intensity_units(first_bin_ints)
@@ -259,9 +286,9 @@ function _binretentions_with_grid(
         mzints = @view ints[:, col]
         mzvars = prepare_variance_column(@view vars_in[:, col])
         mzints_for_trace = attach_intensity_units(mzints)
-        _, bin_ints, bin_vars = _binretention_trace(
+        _, bin_ints, bin_vars = binretentiontrace(
             rets, mzints_for_trace, bin_edges, mzvars;
-            zero_threshold=zero_threshold_eff, rho_lag1=rhos[col], rho_max=rho_max)
+            zero_threshold=zero_threshold_eff, rho=columnrho(col))
 
         im[:, col] .= strip_intensity_units(bin_ints)
         vars[:, col] .= bin_vars
@@ -289,9 +316,8 @@ end
     binretentions(
         vmsm::AbstractVarianceMassScanMatrix,
         rgrid::RetentionGrid,
-        rho_lag1::Union{AbstractVector{<:Real}, Real};
-        zero_threshold::Number=1e-8,
-        rho_max::Real=0.8
+        rho::Union{Real, AbstractVector{<:Real}, AbstractMatrix{<:Real}};
+        zero_threshold::Number=1e-8
     ) -> VarianceMassScanMatrix
 
     binretentions(vmsm::AbstractVarianceMassScanMatrix, rgrid::RetentionGrid; kwargs...)
@@ -301,34 +327,43 @@ matrix and propagating the stored per-cell variances.
 
 Retentions are converted to the grid's retention unit before bin assignment. The returned
 matrix stores bin centers in the grid's raw retention scale and uses the grid's
-`retentionunit`. Intensities are inverse-variance weighted within each bin. The stored
-variances are propagated as variances of the weighted means and inflated with
-[`vif`](@ref JuChrom.vif) using `rho_lag1`.
+`retentionunit`. Intensities are inverse-variance weighted within each bin (weights
+`w = 1/v`, variances below `zero_threshold` raised to it). The variance of each weighted mean
+accounts for the lag-1 correlation `ρ` of the noise of consecutive scans of an ion:
 
-Scalar `rho_lag1` inputs are broadcast across m/z columns; vector inputs must have one
-lag-1 correlation per m/z channel. No Jacobian scaling is applied. If the data were
-retention-mapped before binning, apply the mapping to the `VarianceMassScanMatrix` first
-so the stored intensities and variances are already on the mapped scale.
+    variance = 1/W + 2 Σ ρ_k / (W² sqrt(v_k v_{k+1}))
+
+with `W = Σ w` over the bin and the sum over pairs of consecutive scans `k`, `k + 1` in the
+bin. For equal variances this is `(v/n) (1 + 2ρ (n - 1)/n)`.
+
+`rho` is one value for all ions, a vector with one value per m/z channel, or a matrix of the
+size of the data whose entry `[k, j]` is the correlation between scans `k` and `k + 1` of
+ion `j`, as returned by [`rhopred`](@ref). Values must lie in `[-1/2, 1/2]`, the range
+possible for a correlation that reaches only the next scan. Without `rho` the readings are
+taken as uncorrelated.
+
+No Jacobian scaling is applied. If the data were retention-mapped before binning, apply the
+mapping to the `VarianceMassScanMatrix` first so the stored intensities and variances are
+already on the mapped scale; compute a `rho` matrix before the mapping, on the calibration
+scale of the noise model (the mapping keeps the scans).
 
 See also
 [`VarianceMassScanMatrix`](@ref JuChrom.VarianceMassScanMatrix),
 [`RetentionGrid`](@ref JuChrom.RetentionGrid),
 [`densestgrid`](@ref JuChrom.densestgrid),
-[`vif`](@ref JuChrom.vif).
+[`rhopred`](@ref).
 """
 function binretentions(
     vmsm::AbstractVarianceMassScanMatrix,
     rgrid::RetentionGrid,
-    rho_lag1::Union{AbstractVector{<:Real}, Real};
-    zero_threshold::Number=1e-8,
-    rho_max::Real=0.8)
+    rho::Union{Real, AbstractVector{<:Real}, AbstractMatrix{<:Real}};
+    zero_threshold::Number=1e-8)
 
-    binned_msm, binned_variances = _binretentions_with_grid(
+    binned_msm, binned_variances = binretentionswithgrid(
         vmsm,
         rgrid,
-        rho_lag1;
-        zero_threshold=zero_threshold,
-        rho_max=rho_max)
+        rho;
+        zero_threshold=zero_threshold)
 
     VarianceMassScanMatrix(binned_msm, binned_variances)
 end
@@ -336,15 +371,13 @@ end
 function binretentions(
     vmsm::AbstractVarianceMassScanMatrix,
     rgrid::RetentionGrid;
-    zero_threshold::Number=1e-8,
-    rho_max::Real=0.8)
+    zero_threshold::Number=1e-8)
 
     binretentions(
         vmsm,
         rgrid,
         0.0;
-        zero_threshold=zero_threshold,
-        rho_max=rho_max)
+        zero_threshold=zero_threshold)
 end
 
 # ── binmzvalues ───────────────────────────────────────────────────────────────────────────

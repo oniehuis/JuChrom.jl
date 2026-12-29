@@ -13,8 +13,9 @@ countvariances
 ## Alkane-ladder variance model
 
 ```@docs
-LinearObservedIntensityVarianceModel
+ProportionalIntensityVarianceModel
 AlkaneVarianceFit
 fitalkanevariancemodel
 varpred
+rhopred
 ```
