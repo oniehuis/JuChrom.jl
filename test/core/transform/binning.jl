@@ -154,6 +154,11 @@ end
         rho=[0.4, 0.0])
     W = 1.0 + 0.25
     @test only(unequal) ≈ 1 / W + 2 * 0.4 / (W^2 * sqrt(1.0 * 4.0))
+    # Scans outside the grid are skipped and link to nothing.
+    _, outsideavg, outside = JuChrom.binretentiontrace([-0.5, 0.0, 0.5, 1.5],
+        [9.0, 1.0, 2.0, 9.0], [0.0, 1.0], [1.0, 1.0, 4.0, 1.0]; rho=0.4)
+    @test only(outsideavg) ≈ (1.0 + 2.0 / 4) / W
+    @test only(outside) ≈ 1 / W + 2 * 0.4 / (W^2 * 2.0)
     _, _, unitful = JuChrom.binretentiontrace([0.0, 0.5]u"s", [1.0, 2.0]u"pA", [0.0, 1.0]u"s",
         [1.0, 4.0]u"pA^2"; rho=0.4, zero_threshold=1e-8u"pA^2")
     @test only(unitful) ≈ (1 / W + 2 * 0.4 / (W^2 * 2.0)) * u"pA^2"

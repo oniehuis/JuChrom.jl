@@ -27,13 +27,8 @@ function alkane_variance_summary_model_parameter(value)
     string(value)
 end
 
-function alkane_variance_summary_correlation(value)
-    if value isa Real && isfinite(value)
-        return @sprintf("%.3f", Float64(value))
-    end
-
-    string(value)
-end
+# Model correlations are validated finite reals.
+alkane_variance_summary_correlation(value) = @sprintf("%.3f", Float64(value))
 
 function alkane_variance_summary_steps(steps; limit::Integer=16)
     values = Int.(collect(steps))

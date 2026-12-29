@@ -1016,6 +1016,9 @@ end
     @test varpred(8000.0u"fA", unitproportionalmodel) ≈ 4.0 * 1.0 * 8.0 * u"pA^2"
     @test rhopred(4.0u"pA", unitproportionalmodel) ≈ 0.2
     @test_throws ArgumentError varpred(101.0u"pA", unitproportionalmodel; extrapolation=:throw)
+    @test varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0) == 3.0u"pA^2"
+    @test varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0u"pA^2") == 3.0u"pA^2"
+    @test_throws Unitful.DimensionError varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0u"s")
     unitmsm = MassScanMatrix([1.0, 2.0]u"s", [100.0], reshape([8.0, 0.0], 2, 1)u"pA")
     @test rawvariances(varpred(unitmsm, ProportionalIntensityVarianceModel(
         4.0u"pA", 0.5u"pA", 0.0, 100.0))) == [32.0; 2.0;;]
