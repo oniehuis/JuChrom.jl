@@ -166,3 +166,6 @@ end
 @safetestset "ext/makie_extensions/tictrace" begin
     include("ext/makie_extensions/tictrace.jl")
 end
+@safetestset "ext/makie_extensions/variancemodel" begin
+    include("ext/makie_extensions/variancemodel.jl")
+end
