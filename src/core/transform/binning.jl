@@ -1,10 +1,12 @@
 # ── binretentions ─────────────────────────────────────────────────────────────────────────
 
-# Inverse-variance weighted means of one trace in the bins and their variances. `rho` is the
-# lag-1 correlation of the noise of consecutive scans: one value, or one per scan (entry k for
-# scans k and k + 1). Per bin with weights w = 1/v and W = Σw:
-#     var = 1/W + 2 Σ ρ_k / (W² sqrt(v_k v_{k+1})),
-# the sum over pairs of consecutive scans in the bin.
+# Means of one trace in the bins and their variances. `rho` is the lag-1 correlation of the
+# noise of consecutive scans: one value, or one per scan (entry k for scans k and k + 1). Per
+# bin of n scans:
+#     var = (Σ v_k + 2 Σ ρ_k sqrt(v_k v_{k+1})) / n²,
+# the second sum over pairs of consecutive scans in the bin. The readings are averaged with
+# equal weights: weights 1/v from variances that follow the readings would favour readings
+# that fall low by chance and pull the mean down.
 function binretentiontrace(
     retentions::AbstractVector{<:Number},
     intensities::AbstractVector{<:Number},
@@ -83,8 +85,8 @@ function binretentiontrace(
     i₁_promoted = isunitful(i₁) ? 1.0 * i₁ : float(i₁)
     v₁_promoted = isunitful(v₁) ? 1.0 * v₁ : float(v₁)
 
-    weight_type = typeof(inv(v₁_promoted))
-    term_type = typeof(inv(v₁_promoted) * i₁_promoted)
+    term_type = typeof(i₁_promoted)
+    variance_term_type = typeof(v₁_promoted)
 
     # avg_type / var_type capture the eventual element type of the binned results.
     avg_type = isunitful(i₁) ? typeof(i₁_promoted) : Float64
@@ -96,23 +98,23 @@ function binretentiontrace(
         bin_centers[j] = (bin_edges[j] + bin_edges[j+1]) / 2
     end
 
-    # Weighted accumulators implement Σ wᵢ yᵢ / Σ wᵢ, plus the correlation terms of
+    # Accumulators: sums of the intensities and variances, and the correlation terms of
     # consecutive scans in the same bin.
-    weighted_sum = Vector{term_type}(undef, n_bins)
-    weight_sum = Vector{weight_type}(undef, n_bins)
-    link_sum = Vector{weight_type}(undef, n_bins)
+    intensity_sum = Vector{term_type}(undef, n_bins)
+    variance_sum = Vector{variance_term_type}(undef, n_bins)
+    link_sum = Vector{variance_term_type}(undef, n_bins)
     point_count = Vector{Int}(undef, n_bins)
     @inbounds for j in 1:n_bins
-        weighted_sum[j] = zero(term_type)
-        weight_sum[j] = zero(weight_type)
-        link_sum[j] = zero(weight_type)
+        intensity_sum[j] = zero(term_type)
+        variance_sum[j] = zero(variance_term_type)
+        link_sum[j] = zero(variance_term_type)
         point_count[j] = 0
     end
 
     # Pre-compute the target bin index for every retention via vectorized search.
     bin_indices = searchsortedlast.(Base.RefValue(bin_edges), retentions)
 
-    # Sweep all observations once, accumulating weighted moments per bin.
+    # Sweep all observations once, accumulating the sums per bin.
     previous_bin = 0
     previous_variance = v₁_promoted
     @inbounds for k in eachindex(retentions)
@@ -125,20 +127,19 @@ function binretentiontrace(
             continue
         end
 
-        # Clamp tiny variances before inverting to avoid runaway weights.
+        # Variances below the threshold are raised to it.
         v_clamped = variance < zero_threshold ? zero_threshold : variance
         v_clamped_f = isunitful(v_clamped) ? 1.0 * v_clamped : float(v_clamped)
-        w = inv(v_clamped_f)
 
         intensity_f = isunitful(intensity) ? 1.0 * intensity : float(intensity)
 
-        # Accumulate weighted contributions for this bin.
-        weighted_sum[b] += w * intensity_f
-        weight_sum[b] += w
+        # Accumulate the contributions for this bin.
+        intensity_sum[b] += intensity_f
+        variance_sum[b] += v_clamped_f
         point_count[b] += 1
         if previous_bin == b
             ρ = rho isa AbstractVector ? rho[k - 1] : rho
-            link_sum[b] += float(ρ) / sqrt(previous_variance * v_clamped_f)
+            link_sum[b] += float(ρ) * sqrt(previous_variance * v_clamped_f)
         end
         previous_bin = b
         previous_variance = v_clamped_f
@@ -147,13 +148,12 @@ function binretentiontrace(
     avg_intensities = Vector{avg_type}(undef, n_bins)
     bin_variances = Vector{var_type}(undef, n_bins)
 
-    # Finalize each bin: compute weighted mean and inflated variance from the moments.
+    # Finalize each bin: the mean and its variance with the correlation of consecutive scans.
     @inbounds for j in 1:n_bins
-        if point_count[j] > 0 && !iszero(weight_sum[j])
-            avg_intensities[j] = (weighted_sum[j] / weight_sum[j]) :: avg_type
-            # variance of the weighted mean with the correlation of consecutive scans
-            W = weight_sum[j]
-            bin_variances[j] = (inv(W) + 2 * link_sum[j] / (W * W)) :: var_type
+        if point_count[j] > 0
+            n = point_count[j]
+            avg_intensities[j] = (intensity_sum[j] / n) :: avg_type
+            bin_variances[j] = ((variance_sum[j] + 2 * link_sum[j]) / n^2) :: var_type
         else
             avg_intensities[j] = zero(avg_type)
             if var_type <: Unitful.AbstractQuantity
@@ -164,7 +164,7 @@ function binretentiontrace(
         end
     end
 
-    # Return midpoints, inverse-variance means, and variance estimates.
+    # Return midpoints, means, and variance estimates.
     bin_centers, avg_intensities, bin_variances
 end
 
@@ -327,14 +327,16 @@ matrix and propagating the stored per-cell variances.
 
 Retentions are converted to the grid's retention unit before bin assignment. The returned
 matrix stores bin centers in the grid's raw retention scale and uses the grid's
-`retentionunit`. Intensities are inverse-variance weighted within each bin (weights
-`w = 1/v`, variances below `zero_threshold` raised to it). The variance of each weighted mean
+`retentionunit`. The intensities of the `n` scans in a bin are averaged with equal weights.
+Weights `1/v` from variances that follow the recorded intensities would give readings that
+fall low by chance a higher weight and pull the mean down. The variance of each mean
 accounts for the lag-1 correlation `ρ` of the noise of consecutive scans of an ion:
 
-    variance = 1/W + 2 Σ ρ_k / (W² sqrt(v_k v_{k+1}))
+    variance = (Σ v_k + 2 Σ ρ_k sqrt(v_k v_{k+1})) / n²
 
-with `W = Σ w` over the bin and the sum over pairs of consecutive scans `k`, `k + 1` in the
-bin. For equal variances this is `(v/n) (1 + 2ρ (n - 1)/n)`.
+with the first sum over the scans of the bin (variances below `zero_threshold` raised to it)
+and the second over pairs of consecutive scans `k`, `k + 1` in the bin. For equal variances
+this is `(v/n) (1 + 2ρ (n - 1)/n)`.
 
 `rho` is one value for all ions, a vector with one value per m/z channel, or a matrix of the
 size of the data whose entry `[k, j]` is the correlation between scans `k` and `k + 1` of

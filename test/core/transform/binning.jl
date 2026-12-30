@@ -149,19 +149,24 @@ end
     @test matrix[:, 2] ≈ [0.2, 0.2]
     @test rawintensities(binretentions(vmsm, rgrid, rho)) ≈ rawintensities(binretentions(vmsm, rgrid))
 
-    # Unequal variances: var = 1/W + 2 Σ ρ_k / (W² sqrt(v_k v_k+1)).
-    _, _, unequal = JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0], [1.0, 4.0];
-        rho=[0.4, 0.0])
-    W = 1.0 + 0.25
-    @test only(unequal) ≈ 1 / W + 2 * 0.4 / (W^2 * sqrt(1.0 * 4.0))
+    # Unequal variances: equal weights, var = (Σ v_k + 2 Σ ρ_k sqrt(v_k v_k+1)) / n².
+    _, unequalavg, unequal = JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0],
+        [1.0, 4.0]; rho=[0.4, 0.0])
+    @test only(unequalavg) ≈ 1.5
+    @test only(unequal) ≈ (1.0 + 4.0 + 2 * 0.4 * sqrt(1.0 * 4.0)) / 4
     # Scans outside the grid are skipped and link to nothing.
     _, outsideavg, outside = JuChrom.binretentiontrace([-0.5, 0.0, 0.5, 1.5],
         [9.0, 1.0, 2.0, 9.0], [0.0, 1.0], [1.0, 1.0, 4.0, 1.0]; rho=0.4)
-    @test only(outsideavg) ≈ (1.0 + 2.0 / 4) / W
-    @test only(outside) ≈ 1 / W + 2 * 0.4 / (W^2 * 2.0)
-    _, _, unitful = JuChrom.binretentiontrace([0.0, 0.5]u"s", [1.0, 2.0]u"pA", [0.0, 1.0]u"s",
-        [1.0, 4.0]u"pA^2"; rho=0.4, zero_threshold=1e-8u"pA^2")
-    @test only(unitful) ≈ (1 / W + 2 * 0.4 / (W^2 * 2.0)) * u"pA^2"
+    @test only(outsideavg) ≈ 1.5
+    @test only(outside) ≈ (1.0 + 4.0 + 2 * 0.4 * 2.0) / 4
+    _, unitfulavg, unitful = JuChrom.binretentiontrace([0.0, 0.5]u"s", [1.0, 2.0]u"pA",
+        [0.0, 1.0]u"s", [1.0, 4.0]u"pA^2"; rho=0.4, zero_threshold=1e-8u"pA^2")
+    @test only(unitfulavg) ≈ 1.5u"pA"
+    @test only(unitful) ≈ (1.0 + 4.0 + 2 * 0.4 * 2.0) / 4 * u"pA^2"
+    # Variances below the threshold are raised to it.
+    _, _, floored = JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0], [0.0, 4.0];
+        zero_threshold=1.0)
+    @test only(floored) ≈ (1.0 + 4.0) / 4
 
     # rhopred of a model gives the matrix; correlations must lie in [-1/2, 1/2].
     model = ProportionalIntensityVarianceModel(1.0, 1.0, 0.0, 100.0, [2.0, 40.0], [1.0, 1.0],
