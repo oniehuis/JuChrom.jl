@@ -151,6 +151,11 @@ function Base.show(io::IO, ::MIME"text/plain", fit::AlkaneVarianceFit)
         println(io, "  longer-link check U3/U2: ",
             alkane_variance_summary_significant(check; sigdigits=3),
             " (1 when no correlation reaches beyond the next scan)")
+        low = alkane_variance_summary_value(qc, :lowlevelclasses, 0)
+        low > 0 && println(io, "  low levels: ", low, " classes below ",
+            alkane_variance_summary_significant(
+                alkane_variance_summary_value(qc, :lowlevelupto, NaN)),
+            " from the peak-free baseline")
     end
     println(io, "  diagnostics: robust slope CV ",
         alkane_variance_summary_percent(alkane_variance_summary_value(qc, :robustslope_cv, NaN)),
@@ -228,6 +233,20 @@ fewer than 100 differences at any spacing are reported in `variancefit.levelcurv
 used; between the used class centres `g` and `ρ` are interpolated, beyond them the outer
 values are kept. Without any usable class the model has `g = 1` and `ρ = 0`. The lag-1
 correlations of a run's readings for [`binretentions`](@ref) come from [`rhopred`](@ref).
+
+At a few reading steps the readings are discrete and their distribution is skewed: most lie
+within a step or two of the level, while rare excursions of several steps carry much of the
+variance. The median absolute deviation then measures only the core of the distribution, so the
+lowest classes are taken from the peak-free baseline of the run instead: every reading is
+compared with the mean of its 30 neighbours on either side (itself left out), readings within
+30 scans of a peak (three consecutive readings more than three standard deviations
+`sqrt(b max(level, q))` above their level) are left out, and per class of the level `g` is
+the plain variance of the deviations divided by `sqrt(max(level, q))`, over `b` (corrected
+for the noise of the mean), and `ρ` their lag-1 correlation (classes of at least 1000
+readings). From the lowest class upward these values replace the curve as long as they
+exceed it by more than 20 % and the class starts below the proportional range; from the
+first class where both agree the curve from the peak residuals is kept (`qc.lowlevelclasses`
+and `qc.lowlevelupto` report how many classes and up to which level).
 
 The fields `flatrecords` and `flatqc` are no longer used and stay empty.
 """
@@ -812,10 +831,14 @@ function alkane_variance_fit_run_variance_model(run)
             readingstep;
             intensity_max=intensity_max,
         )
-        curves = alkane_variance_level_curves(
-            run.residualrecords,
-            variancefit.model.slope,
-            readingstep,
+        curves = alkane_variance_low_level_curves(
+            alkane_variance_level_curves(
+                run.residualrecords,
+                variancefit.model.slope,
+                readingstep,
+            ),
+            alkane_variance_baseline_noise(run.msm, variancefit.model.slope, readingstep),
+            proportional.lower,
         )
         model = ProportionalIntensityVarianceModel(
             variancefit.model.slope,
@@ -1132,6 +1155,122 @@ function alkane_variance_level_curves(
     )
 end
 
+# Noise at low levels from the peak-free baseline of the run. At a few reading steps the
+# readings are discrete and their distribution is skewed: most lie within a step or two of
+# the level, rare excursions of several steps carry much of the variance. The median absolute
+# deviation of the level curves then measures only the core of the distribution, and the curve
+# lies too low there. Each reading of every ion is compared with the mean of its `halfwidth`
+# neighbours on either side (the reading itself left out); readings within `halfwidth` scans
+# of a peak (three consecutive readings more than three standard deviations
+# sqrt(b max(level, q)) above their level) are left out. Per class of `width` doublings of the
+# level (at least q, as in `alkane_variance_level_curves`), with x = deviation /
+# sqrt(max(level, q)): `noisefactor` = plain variance of x / b, corrected for the noise of the
+# mean (factor 1 + 1/(2 halfwidth)), and `rho` = lag-1 correlation of x (pairs of consecutive
+# kept readings, in the class of the first). Classes with fewer than `minrecords` readings are
+# left out.
+function alkane_variance_baseline_noise(
+    msm,
+    slope::Real,
+    readingstep::Real;
+    width::Real=0.5,
+    halfwidth::Integer=30,
+    minrecords::Integer=1000,
+)
+    X = rawintensities(msm)
+    b = Float64(slope)
+    q = Float64(readingstep)
+    w = Float64(width)
+    h = Int(halfwidth)
+    n = size(X, 1)
+    # per class: number, sum of x, sum of x², number of pairs, sum of x[t] x[t + 1]
+    sums = Dict{Int, NTuple{5, Float64}}()
+    level = zeros(n)
+    x = zeros(n)
+    kept = falses(n)
+    for j in axes(X, 2)
+        y = Float64.(view(X, :, j))
+        total = [0.0; cumsum(y)]
+        fill!(kept, false)
+        peak = falses(n)
+        above = 0
+        for t in (h + 1):(n - h)
+            level[t] = (total[t + h + 1] - total[t - h] - y[t]) / 2h
+            above = y[t] > level[t] + 3sqrt(b * max(level[t], q)) ? above + 1 : 0
+            above ≥ 3 && (peak[(t - 2):t] .= true)
+        end
+        nearpeak = [0; cumsum(peak)]
+        for t in (h + 1):(n - h)
+            nearpeak[min(t + h, n) + 1] - nearpeak[max(t - h, 1)] == 0 || continue
+            kept[t] = true
+            x[t] = (y[t] - level[t]) / sqrt(max(level[t], q))
+        end
+        for t in (h + 1):(n - h)
+            kept[t] || continue
+            class = floor(Int, log2(max(level[t], q) / q) / w)
+            c, s, s2, p, sp = get(sums, class, (0.0, 0.0, 0.0, 0.0, 0.0))
+            pair = t < n - h && kept[t + 1]
+            sums[class] = (c + 1, s + x[t], s2 + x[t]^2, p + pair, sp + (pair ? x[t] * x[t + 1] : 0.0))
+        end
+    end
+    classes = NamedTuple[]
+    for class in sort!(collect(keys(sums)))
+        c, s, s2, p, sp = sums[class]
+        c ≥ minrecords && p > 0 || continue
+        variance = (s2 / c - (s / c)^2) / (1 + 1 / 2h)
+        push!(classes, (
+            lower=q * 2.0^(class * w),
+            upper=q * 2.0^((class + 1) * w),
+            centre=2.0^((class + 0.5) * w),
+            count=Int(c),
+            noisefactor=variance / b,
+            rho=clamp(sp / p / (s2 / c), -0.5, 0.5),
+        ))
+    end
+
+    classes
+end
+
+# The level curves with their lowest classes from the peak-free baseline
+# (`alkane_variance_baseline_noise`, in `baseline`): from the lowest baseline class upward, as
+# long as its noise factor exceeds the curve's by more than `tolerance` (relative) and its
+# lower edge lies below `upper` (the start of the proportional range); such a class replaces
+# the curve's class with the same centre or is added below it. From the first class where the
+# two agree the curve from the peak residuals is kept: above a few reading steps its median
+# absolute deviation measures the variance, and it is free of slow drifts of the baseline.
+# The variance does not fall with the level: a replaced class takes at most the variance of
+# the class above it (a few gross excursions, single readings hundreds of counts above their
+# level, can inflate the plain variance of a sparse class many times). `lowlevel` reports the
+# baseline classes, the number of replaced classes and the upper edge of the last one (NaN if
+# none).
+function alkane_variance_low_level_curves(curves, baseline, upper::Real; tolerance::Real=0.2)
+    none = merge(curves, (lowlevel=(classes=baseline, replaced=0, upto=NaN),))
+    curves.status === :ok || return none
+    taken = NamedTuple[]
+    for class in baseline
+        class.lower < upper || break
+        g = variance_level_curve(curves.noisefactor, curves.levels, class.centre)
+        class.noisefactor > (1 + tolerance) * g || break
+        push!(taken, class)
+    end
+    isempty(taken) && return none
+    top = last(taken).centre
+    keep = findall(>(top), curves.levels)
+    levels = [class.centre for class in taken]
+    noisefactor = [class.noisefactor for class in taken]
+    # variance in units of b q: noise factor times level (in reading steps)
+    above = isempty(keep) ? Inf : curves.noisefactor[keep[1]] * curves.levels[keep[1]]
+    for k in reverse(eachindex(noisefactor))
+        noisefactor[k] = min(noisefactor[k], above / levels[k])
+        above = noisefactor[k] * levels[k]
+    end
+    merge(curves, (
+        levels=[levels; curves.levels[keep]],
+        noisefactor=[noisefactor; curves.noisefactor[keep]],
+        rho=[[class.rho for class in taken]; curves.rho[keep]],
+        lowlevel=(classes=baseline, replaced=length(taken), upto=last(taken).upper),
+    ))
+end
+
 # Largest fitted intensity of the ladder peaks.
 function alkane_variance_calibration_intensity_max(peakrecords)
     intensities = Float64[
@@ -1316,6 +1455,8 @@ function alkane_variance_run_qc(run, variancefit)
         levelcurvestatus=curves.status,
         levelclasscount=length(model.levels),
         longerlinkcheck=curves.check,
+        lowlevelclasses=curves.lowlevel.replaced,
+        lowlevelupto=curves.lowlevel.upto,
     )
 end
 

@@ -79,6 +79,28 @@ function alkanevariancesyntheticresiduals(
     records
 end
 
+# Poisson-distributed count with mean λ (Knuth's method; small λ only).
+function alkanevariancepoisson(rng, λ)
+    limit = exp(-λ)
+    k = 0
+    p = rand(rng)
+    while p > limit
+        k += 1
+        p *= rand(rng)
+    end
+    k
+end
+
+# Readings of a flat baseline at a few reading steps (one count): counts with mean 1.8 plus
+# rare excursions of `pulse` counts (probability 0.02), so that the median absolute deviation
+# sees only the core while the variance is 1.8 + 0.02 · 0.98 · pulse² (≈ 6.2 for 15).
+function alkanevarianceskewedmsm(rng; scans=6000, ions=2, pulse=15.0)
+    counts = [alkanevariancepoisson(rng, 1.8) + (rand(rng) < 0.02 ? pulse : 0.0)
+        for _ in 1:scans, _ in 1:ions]
+    MassScanMatrix(collect(1.0:scans), u"s", collect(100.0:(99.0 + ions)), nothing,
+        Float64.(counts), nothing)
+end
+
 # Used level classes of a fit with at least `mincount` differences at every spacing.
 alkanevariancewellfilled(fit, mincount) =
     [class for class in fit.variancefit.levelcurves.classes if class.used && class.count ≥ mincount]
@@ -296,6 +318,84 @@ function AlkaneVarianceTestApex(
     )
 end
 
+@testset "low-level noise from the peak-free baseline" begin
+    rng = Random.MersenneTwister(20261230)
+    b = 8.0
+    # Gaussian noise of variance b · 100 at a level of 100: g = 1, no correlation.
+    gaussian = 100.0 .+ sqrt(800.0) .* randn(rng, 6000, 1)
+    msm = MassScanMatrix(collect(1.0:6000), u"s", [100.0], nothing, gaussian, nothing)
+    classes = JuChrom.alkane_variance_baseline_noise(msm, b, 1.0)
+    main = classes[argmax([class.count for class in classes])]
+    @test main.lower ≤ 100 < main.upper
+    @test main.centre == 2.0^((floor(Int, 2log2(100)) + 0.5) / 2)
+    @test isapprox(main.noisefactor, 1.0; rtol=0.1)
+    @test abs(main.rho) ≤ 0.05
+    @test sum(class.count for class in classes) ≤ 6000 - 60
+    # A peak takes its readings and those within 30 scans of it out; the rest is unchanged.
+    peaked = copy(gaussian)
+    peaked[3001:3020, 1] .+= 5000 .* exp.(-0.5 .* abs2.(((1:20) .- 10.5) ./ 3))
+    peakclasses = JuChrom.alkane_variance_baseline_noise(
+        MassScanMatrix(collect(1.0:6000), u"s", [100.0], nothing, peaked, nothing), b, 1.0)
+    @test sum(class.count for class in peakclasses) ≤ sum(class.count for class in classes) - 65
+    peakmain = peakclasses[argmax([class.count for class in peakclasses])]
+    @test isapprox(peakmain.noisefactor, main.noisefactor; rtol=0.05)
+    # Skewed counts at about 2.1 reading steps: the plain variance (≈ 6.2) is recovered, far
+    # above what the median absolute deviation gives.
+    skewed = alkanevarianceskewedmsm(rng; ions=3)
+    lowclasses = JuChrom.alkane_variance_baseline_noise(skewed, b, 1.0)
+    level = mean(rawintensities(skewed))
+    lowmain = lowclasses[argmax([class.count for class in lowclasses])]
+    @test isapprox(lowmain.noisefactor * b * level, 6.2; rtol=0.2)
+    deviations = vec(rawintensities(skewed)) .- level
+    @test lowmain.noisefactor * b * level > 1.8JuChrom.alkane_variance_mad_variance(deviations)
+    # Too few readings leave no class.
+    @test isempty(JuChrom.alkane_variance_baseline_noise(msm, b, 1.0; minrecords=10_000))
+
+    # Merging into the level curves: from the lowest class up while the baseline lies more
+    # than 20 % above the curve, then the curve.
+    centres = [2.0^((k + 0.5) / 2) for k in 0:4]
+    baseline = [(lower=centres[k] / 2^0.25, upper=centres[k] * 2^0.25, centre=centres[k],
+        count=2000, noisefactor=g, rho=-0.02) for (k, g) in enumerate((0.3, 0.3, 0.35, 0.52, 0.9))]
+    curves = (status=:ok, levels=centres[2:5], noisefactor=[0.05, 0.1, 0.5, 0.6],
+        rho=[0.0, 0.0, 0.1, 0.1], check=1.0)
+    merged = JuChrom.alkane_variance_low_level_curves(curves, baseline, 100.0)
+    @test merged.levels == centres
+    @test merged.noisefactor == [0.3, 0.3, 0.35, 0.5, 0.6]
+    @test merged.rho == [-0.02, -0.02, -0.02, 0.1, 0.1]
+    @test merged.lowlevel.replaced == 3
+    @test merged.lowlevel.upto == baseline[3].upper
+    @test merged.lowlevel.classes === baseline
+    @test merged.check == 1.0
+    # Not beyond the start of the proportional range.
+    capped = JuChrom.alkane_variance_low_level_curves(curves, baseline, baseline[2].lower)
+    @test capped.lowlevel.replaced == 1
+    @test capped.levels == [centres[1]; centres[2:5]]
+    # ... and its variance at most that of the class above it.
+    @test capped.noisefactor ≈ [0.05centres[2] / centres[1], 0.05, 0.1, 0.5, 0.6]
+    # A class inflated by a few gross excursions is limited by the class above it, also
+    # among the replaced classes.
+    inflated = [merge(class, (noisefactor=g,))
+        for (class, g) in zip(baseline, (40.0, 0.6, 0.35, 0.52, 0.9))]
+    limited = JuChrom.alkane_variance_low_level_curves(curves, inflated, 100.0)
+    @test limited.lowlevel.replaced == 3
+    @test limited.noisefactor ≈
+        [0.35centres[3] / centres[1], 0.35centres[3] / centres[2], 0.35, 0.5, 0.6]
+    @test issorted(limited.noisefactor .* limited.levels)
+    # Nothing to replace: agreement at the lowest class, no baseline, or no usable curve.
+    agreeing = [merge(baseline[2], (noisefactor=0.055,))]
+    for unchanged in (
+        JuChrom.alkane_variance_low_level_curves(curves, agreeing, 100.0),
+        JuChrom.alkane_variance_low_level_curves(curves, NamedTuple[], 100.0),
+        JuChrom.alkane_variance_low_level_curves(merge(curves, (status=:too_few_differences,)),
+            baseline, 100.0),
+    )
+        @test unchanged.levels == curves.levels
+        @test unchanged.noisefactor == curves.noisefactor
+        @test unchanged.lowlevel.replaced == 0
+        @test isnan(unchanged.lowlevel.upto)
+    end
+end
+
 @testset "fitalkanevariancemodel entry point" begin
     raw, signal, result = alkanevariancemassspectruminputs(; baseline=true)
     prepared = JuChrom.alkane_variance_prepare_peak_inputs(
@@ -448,6 +548,23 @@ end
     @test length(arclasses) ≥ 6
     @test sum(class.count * class.check for class in arclasses) /
         sum(class.count for class in arclasses) > 1.04
+
+    # The tiny matrix of the synthetic run has no peak-free baseline: no low-level classes.
+    @test modelfit.qc.lowlevelclasses == 0
+    @test isnan(modelfit.qc.lowlevelupto)
+    @test !occursin("low levels:", fitdisplay)
+    # With a skewed low-level baseline in the run the lowest classes come from it: the curve
+    # from the residuals (variance b · I · I / knee below the knee) is far too low there.
+    lowfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(merge(
+        syntheticrun, (msm=alkanevarianceskewedmsm(rng; pulse=40.0),))))
+    @test lowfit.success
+    @test lowfit.qc.lowlevelclasses ≥ 1
+    @test lowfit.qc.lowlevelupto == lowfit.variancefit.levelcurves.lowlevel.upto
+    @test occursin("low levels:", sprint(io -> show(io, MIME"text/plain"(), lowfit)))
+    @test isapprox(varpred(2.6, lowfit.model), 1.8 + 0.02 * 0.98 * 40^2; rtol=0.25)
+    @test varpred(2.6, lowfit.model) > 2varpred(2.6, modelfit.model)
+    @test varpred(1000.0, lowfit.model) ≈ lowfit.model.slope * 1000 *
+        JuChrom.variance_level_curve(lowfit.model.noisefactor, lowfit.model.levels, 1000.0)
 
     # Without any class of enough differences the curves stay flat (g = 1, ρ = 0).
     flatcurves = JuChrom.alkane_variance_level_curves(
