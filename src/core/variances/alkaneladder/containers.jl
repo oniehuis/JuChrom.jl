@@ -1,113 +1,97 @@
 """
-    LinearObservedIntensityVarianceModel(
-        intercept,
+    ProportionalIntensityVarianceModel(
         slope,
-        intensity_offset,
+        readingstep,
         intensity_min,
         intensity_max,
-        rho_lag1
+        levels=[1.0],
+        noisefactor=ones(length(levels)),
+        rho=zeros(length(levels))
     )
 
-Empirical variance model calibrated from alkane ladder peak residuals:
+Noise model of the readings, as calibrated by [`fitalkanevariancemodel`](@ref):
 
-    variance(I) = intercept + slope * max(I - intensity_offset, 0)
+    variance(I) = slope * g(I) * max(I, readingstep)
 
-`I` is the baseline-inclusive observed intensity on the same preprocessing scale used
-during calibration. `intercept` is the variance at `intensity_offset`, typically the
-flat-region baseline intensity. `intensity_min` and `intensity_max` record the calibrated
-range used for extrapolation checks; for this model the lower bound is normally `0`
-because all intensities below `intensity_offset` predict the baseline variance. `rho_lag1`
-stores the estimated lag-1 residual autocorrelation for variance inflation during scan
-pooling.
+`I` is the baseline-inclusive recorded intensity on the same preprocessing scale used
+during calibration. `readingstep` is the smallest step of the readings (one count for count
+data); it is a floor that keeps readings of zero at a finite variance, not a fitted base
+noise.
 
-The model can be unitless or unitful. For unitful models, `intercept` must have
-intensity² units, and `slope` and `intensity_offset` must have intensity units.
-`rho_lag1` is always unitless.
+The noise factor `g` and the lag-1 correlation `ρ` of the noise of a reading with the next
+scan of the same ion depend on the level. `levels` are the centres of the level classes in
+units of `readingstep` (strictly increasing); `noisefactor` and `rho` are the values measured
+there. Between the centres both are interpolated linearly in `log2(max(I, readingstep) /
+readingstep)`; beyond the outer centres the outer values are kept. The defaults give a plain
+proportional model without correlation. `rho` must lie in `[-1/2, 1/2]`, the range possible
+for a correlation that reaches only the next scan; see [`rhopred`](@ref).
+
+`intensity_min` and `intensity_max` record the calibrated range used for extrapolation
+checks.
+
+The model can be unitless or unitful. For unitful models, `slope` and `readingstep` must
+have intensity units; `intensity_min`, `intensity_max`, `levels`, `noisefactor` and `rho`
+are unitless numbers.
 """
-struct LinearObservedIntensityVarianceModel{
+struct ProportionalIntensityVarianceModel{
     T1<:Number,
     T2<:Number,
-    T3<:Number,
+    T3<:Real,
     T4<:Real,
-    T5<:Real,
-    T6<:Real
 }
-    intercept::T1
-    slope::T2
-    intensity_offset::T3
-    intensity_min::T4
-    intensity_max::T5
-    rho_lag1::T6
+    slope::T1
+    readingstep::T2
+    intensity_min::T3
+    intensity_max::T4
+    levels::Vector{Float64}
+    noisefactor::Vector{Float64}
+    rho::Vector{Float64}
 
-    function LinearObservedIntensityVarianceModel(
-        intercept::T1,
-        slope::T2,
+    function ProportionalIntensityVarianceModel(
+        slope::T1,
+        readingstep::T2,
         intensity_min::T3,
         intensity_max::T4,
-        rho_lag1::T5
-    ) where {
-        T1<:Number,
-        T2<:Number,
-        T3<:Number,
-        T4<:Real,
-        T5<:Real
-    }
-        LinearObservedIntensityVarianceModel(
-            intercept,
-            slope,
-            zero(slope),
-            intensity_min,
-            intensity_max,
-            rho_lag1,
-        )
-    end
-
-    function LinearObservedIntensityVarianceModel(
-        intercept::T1,
-        slope::T2,
-        intensity_offset::T3,
-        intensity_min::T4,
-        intensity_max::T5,
-        rho_lag1::T6
-    ) where {
-        T1<:Number,
-        T2<:Number,
-        T3<:Number,
-        T4<:Real,
-        T5<:Real,
-        T6<:Real
-    }
-        validate_linear_observed_intensity_variance_units(
-            intercept,
-            slope,
-            intensity_offset,
-        )
-        isfinite(intensity_offset) || throw(ArgumentError(
-            "intensity_offset must be finite"))
+        levels::AbstractVector{<:Real}=[1.0],
+        noisefactor::AbstractVector{<:Real}=ones(length(levels)),
+        rho::AbstractVector{<:Real}=zeros(length(levels)),
+    ) where {T1<:Number, T2<:Number, T3<:Real, T4<:Real}
+        isunitful(slope) == isunitful(readingstep) || throw(
+            Unitful.DimensionError(slope, readingstep))
+        isunitful(slope) && Unitful.dimension(slope) != Unitful.dimension(readingstep) &&
+            throw(Unitful.DimensionError(slope, readingstep))
+        isfinite(slope) && slope ≥ zero(slope) || throw(ArgumentError(
+            "slope must be finite and nonnegative"))
+        isfinite(readingstep) && readingstep > zero(readingstep) || throw(ArgumentError(
+            "readingstep must be finite and positive"))
         isfinite(intensity_min) || throw(ArgumentError("intensity_min must be finite"))
         isfinite(intensity_max) || throw(ArgumentError("intensity_max must be finite"))
         intensity_min ≤ intensity_max || throw(ArgumentError(
             "intensity_min must be less than or equal to intensity_max"))
-        isfinite(rho_lag1) || throw(ArgumentError("rho_lag1 must be finite"))
-        abs(rho_lag1) < 1 || throw(ArgumentError("rho_lag1 must satisfy abs(rho_lag1) < 1"))
+        !isempty(levels) || throw(ArgumentError("levels must not be empty"))
+        length(noisefactor) == length(levels) == length(rho) || throw(ArgumentError(
+            "levels, noisefactor and rho must have the same length"))
+        all(level -> isfinite(level) && level > 0, levels) || throw(ArgumentError(
+            "levels must be finite and positive"))
+        all(>(0), diff(levels)) || throw(ArgumentError("levels must be strictly increasing"))
+        all(factor -> isfinite(factor) && factor > 0, noisefactor) || throw(ArgumentError(
+            "noisefactor must be finite and positive"))
+        all(value -> isfinite(value) && abs(value) ≤ 0.5, rho) || throw(ArgumentError(
+            "rho must be finite and lie in [-1/2, 1/2]"))
 
-        zero_intercept = zero(intercept)
-        zero_slope = zero(slope)
-        intercept ≥ zero_intercept || throw(ArgumentError("intercept must be nonnegative"))
-        slope ≥ zero_slope || throw(ArgumentError("slope must be nonnegative"))
-
-        new{T1, T2, T3, T4, T5, T6}(
-            intercept,
+        new{T1, T2, T3, T4}(
             slope,
-            intensity_offset,
+            readingstep,
             intensity_min,
             intensity_max,
-            rho_lag1
+            Float64.(levels),
+            Float64.(noisefactor),
+            Float64.(rho),
         )
     end
 end
 
-Base.broadcastable(model::LinearObservedIntensityVarianceModel) = Base.RefValue(model)
+Base.broadcastable(model::ProportionalIntensityVarianceModel) = Base.RefValue(model)
 
 """
     AlkaneVarianceFit
@@ -160,61 +144,28 @@ struct AlkaneVarianceFit{
     variancefit::TVarianceFit
 end
 
-function validate_linear_observed_intensity_variance_units(intercept, slope, intensity_offset)
-    intercept_has_units = isunitful(intercept)
-    slope_has_units = isunitful(slope)
-    offset_has_units = isunitful(intensity_offset)
-
-    if intercept_has_units
-        intensity_ref = sqrt(Unitful.oneunit(intercept))
-        slope_has_units || throw(Unitful.DimensionError(slope, intensity_ref))
-        Unitful.dimension(slope) == Unitful.dimension(intensity_ref) ||
-            throw(Unitful.DimensionError(slope, intensity_ref))
-        offset_has_units || throw(Unitful.DimensionError(intensity_offset, intensity_ref))
-        Unitful.dimension(intensity_offset) == Unitful.dimension(intensity_ref) ||
-            throw(Unitful.DimensionError(intensity_offset, intensity_ref))
-    elseif slope_has_units
-        throw(Unitful.DimensionError(slope, one(Float64)))
-    elseif offset_has_units
-        throw(Unitful.DimensionError(intensity_offset, one(Float64)))
-    end
-
-    nothing
-end
-
-function Base.show(io::IO, model::LinearObservedIntensityVarianceModel)
-    print(io, "LinearObservedIntensityVarianceModel(")
-    print(io, "intercept=", model.intercept)
-    print(io, ", slope=", model.slope)
-    print(io, ", intensity_offset=")
-    print(io, model.intensity_offset)
-    print(io, ", intensity_range=(")
-    print(io, model.intensity_min)
-    print(io, ", ")
-    print(io, model.intensity_max)
-    print(io, "), rho_lag1=")
-    print(io, model.rho_lag1)
+function Base.show(io::IO, model::ProportionalIntensityVarianceModel)
+    print(io, "ProportionalIntensityVarianceModel(")
+    print(io, "slope=", model.slope)
+    print(io, ", readingstep=", model.readingstep)
+    print(io, ", intensity_range=(", model.intensity_min, ", ", model.intensity_max, ")")
+    print(io, ", levelclasses=", length(model.levels))
     print(io, ")")
 end
 
 function Base.show(
     io::IO,
     ::MIME"text/plain",
-    model::LinearObservedIntensityVarianceModel,
+    model::ProportionalIntensityVarianceModel,
 )
-    println(io, "LinearObservedIntensityVarianceModel")
-    print(io, "  variance(I) = ")
-    print(io, model.intercept)
-    print(io, " + ")
-    print(io, model.slope)
-    print(io, " * max(I - ")
-    print(io, model.intensity_offset)
-    println(io, ", 0)")
-    print(io, "  intensity range: [")
-    print(io, model.intensity_min)
-    print(io, ", ")
-    print(io, model.intensity_max)
-    println(io, "]")
-    print(io, "  lag-1 residual autocorrelation: ")
-    print(io, model.rho_lag1)
+    println(io, "ProportionalIntensityVarianceModel")
+    println(io, "  variance(I) = ", model.slope, " * g(I) * max(I, ", model.readingstep, ")")
+    println(io, "  intensity range: [", model.intensity_min, ", ", model.intensity_max, "]")
+    println(io, "  level classes: ", length(model.levels), " (centres ",
+        alkane_variance_summary_significant(first(model.levels)), " to ",
+        alkane_variance_summary_significant(last(model.levels)), " reading steps)")
+    println(io, "  noise factor g: ", alkane_variance_summary_significant(minimum(model.noisefactor)),
+        " to ", alkane_variance_summary_significant(maximum(model.noisefactor)))
+    print(io, "  lag-1 correlation ρ: ", alkane_variance_summary_significant(minimum(model.rho)),
+        " to ", alkane_variance_summary_significant(maximum(model.rho)))
 end

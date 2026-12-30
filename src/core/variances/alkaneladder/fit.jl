@@ -27,13 +27,8 @@ function alkane_variance_summary_model_parameter(value)
     string(value)
 end
 
-function alkane_variance_summary_correlation(value)
-    if value isa Real && isfinite(value)
-        return @sprintf("%.3f", Float64(value))
-    end
-
-    string(value)
-end
+# Model correlations are validated finite reals.
+alkane_variance_summary_correlation(value) = @sprintf("%.3f", Float64(value))
 
 function alkane_variance_summary_steps(steps; limit::Integer=16)
     values = Int.(collect(steps))
@@ -93,7 +88,7 @@ function Base.show(io::IO, fit::AlkaneVarianceFit)
     print(io, ", status=", fit.status)
     print(io, ", peaks=", kept, "/", kept + excluded)
     print(io, ", peakrecords=", alkane_variance_summary_value(qc, :peakrecordcount, length(fit.residualrecords)))
-    print(io, ", flatrecords=", alkane_variance_summary_value(qc, :flatrecordcount, length(fit.flatrecords)))
+    print(io, ", differences=", alkane_variance_summary_value(qc, :differencecount, 0))
     if !isnothing(fit.model)
         print(io, ", model=")
         show(io, fit.model)
@@ -110,11 +105,8 @@ function Base.show(io::IO, ::MIME"text/plain", fit::AlkaneVarianceFit)
     excluded = alkane_variance_summary_value(qc, :excludedpeakcount, length(peakqc.excludedladdersteps))
     total = kept + excluded
     peakrecords = alkane_variance_summary_value(qc, :peakrecordcount, length(fit.residualrecords))
-    flatrecords = alkane_variance_summary_value(qc, :flatrecordcount, length(fit.flatrecords))
-    flatwindows = alkane_variance_summary_value(qc, :flatwindowcount,
-        alkane_variance_summary_value(fit.flatqc, :windowcount, 0))
-    flations = alkane_variance_summary_value(qc, :flationcount,
-        alkane_variance_summary_value(fit.flatqc, :ioncount, 0))
+    differences = alkane_variance_summary_value(qc, :differencecount, 0)
+    readingstep = alkane_variance_summary_value(qc, :readingstep, NaN)
     replacements = sum(row.replacement_count for row in peakqc.rows)
     reasons = alkane_variance_summary_value(qc, :reasons, ())
     error = alkane_variance_summary_value(qc, :error, nothing)
@@ -126,12 +118,10 @@ function Base.show(io::IO, ::MIME"text/plain", fit::AlkaneVarianceFit)
 
     if !isnothing(fit.model)
         print(io, "  model: variance(I) = ")
-        print(io, alkane_variance_summary_model_parameter(fit.model.intercept))
-        print(io, " + ")
         print(io, alkane_variance_summary_model_parameter(fit.model.slope))
-        print(io, " * max(I - ")
-        print(io, alkane_variance_summary_model_parameter(fit.model.intensity_offset))
-        println(io, ", 0)")
+        print(io, " * g(I) * max(I, ")
+        print(io, alkane_variance_summary_model_parameter(fit.model.readingstep))
+        println(io, ")")
         print(io, "  range: [")
         print(io, alkane_variance_summary_significant(fit.model.intensity_min))
         print(io, ", ")
@@ -142,12 +132,32 @@ function Base.show(io::IO, ::MIME"text/plain", fit::AlkaneVarianceFit)
     end
 
     println(io, "  data: peaks ", kept, "/", total,
-        ", records peak/flat ", peakrecords, "/", flatrecords,
-        ", flat windows/ions ", flatwindows, "/", flations)
-    println(io, "  diagnostics: lag1 rho ",
-        alkane_variance_summary_correlation(alkane_variance_summary_value(qc, :lag1, NaN)),
-        " (", alkane_variance_summary_value(qc, :lag1paircount, 0), " pairs)",
-        ", robust slope CV ",
+        ", residual records ", peakrecords,
+        ", differences ", differences,
+        ", reading step ", alkane_variance_summary_significant(readingstep))
+    proportional = alkane_variance_summary_value(qc, :proportionalrange, nothing)
+    isnothing(proportional) || println(io, "  variance proportional to intensity in [",
+        alkane_variance_summary_significant(proportional[1]), ", ",
+        alkane_variance_summary_significant(proportional[2]), ")")
+    if !isnothing(fit.model)
+        model = fit.model
+        println(io, "  level curves: ", length(model.levels), " classes (",
+            alkane_variance_summary_value(qc, :levelcurvestatus, :unknown), "); noise factor g ",
+            alkane_variance_summary_significant(minimum(model.noisefactor)), " to ",
+            alkane_variance_summary_significant(maximum(model.noisefactor)), ", lag-1 rho ",
+            alkane_variance_summary_correlation(minimum(model.rho)), " to ",
+            alkane_variance_summary_correlation(maximum(model.rho)))
+        check = alkane_variance_summary_value(qc, :longerlinkcheck, NaN)
+        println(io, "  longer-link check U3/U2: ",
+            alkane_variance_summary_significant(check; sigdigits=3),
+            " (1 when no correlation reaches beyond the next scan)")
+        low = alkane_variance_summary_value(qc, :lowlevelclasses, 0)
+        low > 0 && println(io, "  low levels: ", low, " classes below ",
+            alkane_variance_summary_significant(
+                alkane_variance_summary_value(qc, :lowlevelupto, NaN)),
+            " from the peak-free baseline")
+    end
+    println(io, "  diagnostics: robust slope CV ",
         alkane_variance_summary_percent(alkane_variance_summary_value(qc, :robustslope_cv, NaN)),
         ", replacements ", replacements)
 
@@ -181,14 +191,64 @@ window. The baseline stored in `result` is used only as the source of a soft bas
 anchor, not as the final fitted baseline.
 
 The returned [`AlkaneVarianceFit`](@ref) stores whether calibration succeeded in
-`success`, the status in `status`, the fitted [`LinearObservedIntensityVarianceModel`](@ref)
+`success`, the status in `status`, the fitted [`ProportionalIntensityVarianceModel`](@ref)
 in `model` when available, final quality control in `qc`, and peak-level diagnostics
 directly as fields. The model is calibrated as
 
-    variance(I) = a_flat + b * max(I - I_flat, 0)
+    variance(I) = b * g(I) * max(I, q)
 
-where `a_flat` and `I_flat` are estimated from flat non-peak regions and `b` is estimated
-robustly from accepted alkane peak residuals.
+with `slope = b` and `readingstep = q`: the noise variance grows in proportion to the
+baseline-inclusive intensity (counting noise), with a floor at the reading step `q`, the median
+over ions of the smallest gap between distinct positive readings (one count for count data, also
+when the acquisition cuts off readings below a threshold), so that readings of zero keep a
+finite variance. `q` is not a fitted base noise. The noise factor `g(I)` and the lag-1
+correlation `ρ(I)` of the noise with the next scan are measured per level class (see below),
+so departures from proportional noise, at low levels and at the top, are part of the model.
+
+`b` comes only from the residuals of the accepted ladder peak fits, so signals of other
+compounds in the standard do not enter. Differences of consecutive scans of the residuals
+remove the smooth part of any envelope misfit. Each one-scan and two-scan difference has a
+predicted variance from the fitted intensities of its scans; dividing by its predicted
+standard deviation for `b = 1` makes all differences comparable. Variances are robust
+(median absolute deviation) estimates.
+
+At low intensities the noise variance of an instrument can be smaller than in proportion to
+the intensity. The range used for `b` is therefore found from the data: the differences are
+grouped by their intensity in doubling ranges (`q`, `2q`, `4q`, ...), and the longest run of
+at least three consecutive groups of at least 100 differences each whose variance per unit
+intensity lies within 20 % of the run median is taken as the proportional range. `b` is the
+median over equal-count intensity bins within this range of the variance of the divided
+two-scan differences. Differences at the steepest quarter of the fitted peaks are left out.
+
+The two level curves come from the same residuals, in classes of half a doubling of the fitted
+level (at least `q`) of the centre reading: second differences `r[t - k] - 2r[t] + r[t + k]`
+of each ion's residuals at spacings `k = 1, 2, 3`, each divided by `sqrt(I[t - k] + 4I[t] +
+I[t + k])` with `I = max(fitted level, q)`, have robust variances `U_k`. A correlation that
+reaches only the next scan leaves `U_2` and `U_3` unchanged and lowers `U_1` by the factor
+`1 - ρ f`, with `f = 4(sqrt(I0 I1) + sqrt(I1 I2)) / (I0 + 4I1 + I2)` for the one-scan triple.
+Hence `g = U_2 / b` and `ρ = (1 - U_1 / U_2) / mean(f)`, clamped to `[-1/2, 1/2]`; `U_3 / U_2`
+near 1 shows that no correlation reaches further (`qc.longerlinkcheck` gives its mean over
+the classes, weighted by their numbers of differences). Readings at the steepest quarter of the fitted peaks are left out. Classes with
+fewer than 100 differences at any spacing are reported in `variancefit.levelcurves` but not
+used; between the used class centres `g` and `ρ` are interpolated, beyond them the outer
+values are kept. Without any usable class the model has `g = 1` and `ρ = 0`. The lag-1
+correlations of a run's readings for [`binretentions`](@ref) come from [`rhopred`](@ref).
+
+At a few reading steps the readings are discrete and their distribution is skewed: most lie
+within a step or two of the level, while rare excursions of several steps carry much of the
+variance. The median absolute deviation then measures only the core of the distribution, so the
+lowest classes are taken from the peak-free baseline of the run instead: every reading is
+compared with the mean of its 30 neighbours on either side (itself left out), readings within
+30 scans of a peak (three consecutive readings more than three standard deviations
+`sqrt(b max(level, q))` above their level) are left out, and per class of the level `g` is
+the plain variance of the deviations divided by `sqrt(max(level, q))`, over `b` (corrected
+for the noise of the mean), and `ρ` their lag-1 correlation (classes of at least 1000
+readings). From the lowest class upward these values replace the curve as long as they
+exceed it by more than 20 % and the class starts below the proportional range; from the
+first class where both agree the curve from the peak residuals is kept (`qc.lowlevelclasses`
+and `qc.lowlevelupto` report how many classes and up to which level).
+
+The fields `flatrecords` and `flatqc` are no longer used and stay empty.
 """
 function fitalkanevariancemodel(
     msm::MassScanMatrix,
@@ -203,17 +263,13 @@ function fitalkanevariancemodel(
         excludeladdersteps,
         "excludeladdersteps",
     )
-    settings = (
-        fitioncount=Int(fitioncount),
-    )
+    settings = (fitioncount=Int(fitioncount),)
     validated = merge(
         alkane_variance_validated_run(msm, result, global_exclusions),
         (settings=settings,),
     )
-    prepared = alkane_variance_prepare_peak_inputs(validated, 1)
-    fitted = alkane_variance_fit_run_variance_model(prepared)
-
-    AlkaneVarianceFit(fitted)
+    AlkaneVarianceFit(alkane_variance_fit_run_variance_model(
+        alkane_variance_prepare_peak_inputs(validated, 1)))
 end
 
 function alkane_variance_reject_unimplemented_keywords(kwargs)
@@ -764,35 +820,46 @@ end
 
 function alkane_variance_fit_run_variance_model(run)
     try
-        flatrecords, flatqc = alkane_variance_flat_nonpeak_residual_records(
-            run,
-            run.residualrecords,
+        readingstep = alkane_variance_reading_step(run.msm)
+        peakdifferences = alkane_variance_peak_difference_records(run.residualrecords)
+        usable = alkane_variance_usable_peak_differences(peakdifferences)
+        proportional = alkane_variance_proportional_range(usable, readingstep)
+        selection = alkane_variance_select_peak_differences(proportional.records)
+        intensity_max = alkane_variance_calibration_intensity_max(run.residualrecords)
+        variancefit = alkane_variance_fit_proportional_model(
+            selection,
+            readingstep;
+            intensity_max=intensity_max,
         )
-        variancefit = alkane_variance_fit_linear_observed_model(
-            run.residualrecords,
-            flatrecords,
+        curves = alkane_variance_low_level_curves(
+            alkane_variance_level_curves(
+                run.residualrecords,
+                variancefit.model.slope,
+                readingstep,
+            ),
+            alkane_variance_baseline_noise(run.msm, variancefit.model.slope, readingstep),
+            proportional.lower,
         )
-        rho = alkane_variance_lag1_autocorrelation(
-            flatrecords,
-            variancefit.model,
-        )
-        model = LinearObservedIntensityVarianceModel(
-            variancefit.model.intercept,
+        model = ProportionalIntensityVarianceModel(
             variancefit.model.slope,
-            variancefit.model.intensity_offset,
+            readingstep,
             variancefit.model.intensity_min,
             variancefit.model.intensity_max,
-            rho.rho,
+            curves.levels,
+            curves.noisefactor,
+            curves.rho,
         )
         variancefit = merge(variancefit, (
             model=model,
-            lag1=rho,
+            levelcurves=curves,
+            proportionalrange=Base.structdiff(proportional, NamedTuple{(:records,)}),
+            peakdifferences=peakdifferences,
         ))
-        varianceqc = alkane_variance_run_qc(run, flatqc, variancefit)
+        varianceqc = alkane_variance_run_qc(run, variancefit)
 
         merge(run, (
-            flatrecords=flatrecords,
-            flatqc=flatqc,
+            flatrecords=NamedTuple[],
+            flatqc=alkane_variance_unused_flat_qc(),
             variancefit=variancefit,
             model=model,
             varianceqc=varianceqc,
@@ -800,7 +867,7 @@ function alkane_variance_fit_run_variance_model(run)
     catch err
         merge(run, (
             flatrecords=NamedTuple[],
-            flatqc=alkane_variance_empty_flat_qc(),
+            flatqc=alkane_variance_unused_flat_qc(),
             variancefit=nothing,
             model=nothing,
             varianceqc=(
@@ -808,7 +875,6 @@ function alkane_variance_fit_run_variance_model(run)
                 status=:failed,
                 reasons=(:variance_model_fit_failed,),
                 error=sprint(showerror, err),
-                flatrecordcount=0,
                 peakrecordcount=length(run.residualrecords),
                 keptpeakcount=length(run.peakqc.includedladdersteps),
                 excludedpeakcount=length(run.peakqc.excludedladdersteps),
@@ -820,618 +886,583 @@ function alkane_variance_fit_run_variance_model(run)
     end
 end
 
-function alkane_variance_flat_nonpeak_residual_records(
-    run,
-    peakrecords;
-    topn::Integer=20,
-    minrecordsperion::Integer=60,
-    peakmargin_scans::Integer=5,
-    flatwindowsize::Integer=17,
-    flatwindowstride=nothing,
-    flat_slope_quantile::Real=0.35,
-    flat_curvature_quantile::Real=0.50,
-    maxwindowsperion::Integer=250,
-)
-    X = Float64.(rawintensities(run.msm))
-    nscans, _ = size(X)
-    retentions = Float64.(rawretentions(run.msm))
-    length(retentions) == nscans || throw(DimensionMismatch(
-        "raw retention count must match the number of scans"))
-    excluded = alkane_variance_flat_nonpeak_exclusion_mask(
-        run.result,
-        nscans;
-        margin_scans=peakmargin_scans,
-    )
-    mzindices, mzvalues = alkane_variance_flat_nonpeak_mzindices(
-        run.msm,
-        peakrecords;
-        topn=topn,
-        minrecords=minrecordsperion,
-    )
-    !isempty(mzindices) || throw(ArgumentError(
-        "no m/z channels with enough accepted peak records are available for " *
-        "flat-region variance estimation"))
+# The calibration no longer uses regions outside the ladder peaks: the fields `flatrecords`
+# and `flatqc` of `AlkaneVarianceFit` stay empty.
+alkane_variance_unused_flat_qc() = (status=:unused, recordcount=0)
 
-    maxusable = alkane_variance_max_contiguous_true(.!excluded)
-    windowsize = min(max(5, Int(flatwindowsize)), maxusable)
-    windowsize ≥ 5 || throw(ArgumentError(
-        "not enough contiguous flat non-peak scans are available"))
-    stride = isnothing(flatwindowstride) ? windowsize : max(1, Int(flatwindowstride))
-    slopeq = clamp(Float64(flat_slope_quantile), 0.01, 0.95)
-    curvatureq = clamp(Float64(flat_curvature_quantile), 0.01, 0.95)
+# Smallest step of the readings: for each ion the smallest gap between its distinct positive
+# readings, the median over ions. For count data, whose readings are multiples of one count,
+# this is one count, also when the acquisition cuts off readings below a threshold. Zeros are
+# left out because the gap from zero to the smallest kept reading is then the threshold.
+function alkane_variance_reading_step(msm)
+    X = rawintensities(msm)
+    gaps = Float64[]
+    readings = Float64[]
+    for j in axes(X, 2)
+        empty!(readings)
+        for value in @view X[:, j]
+            reading = Float64(value)
+            isfinite(reading) && reading > 0 && push!(readings, reading)
+        end
+        sort!(readings)
+        smallest = Inf
+        for k in 2:length(readings)
+            gap = readings[k] - readings[k - 1]
+            0 < gap < smallest && (smallest = gap)
+        end
+        isfinite(smallest) && push!(gaps, smallest)
+    end
+    !isempty(gaps) || throw(ArgumentError(
+        "the run has no ion with two different positive readings to find the reading step"))
+
+    median(gaps)
+end
+
+# One record per scan triple of the residuals of each ion of an accepted peak fit. Differences
+# of the residuals remove the smooth part of any misfit of the peak envelope.
+function alkane_variance_peak_difference_records(residualrecords)
+    grouped = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
+    for (index, record) in pairs(residualrecords)
+        key = (Int(record.runindex), Int(record.ladderstep), Int(record.ionposition))
+        push!(get!(grouped, key, Int[]), index)
+    end
 
     records = NamedTuple[]
-    windowcount = 0
-    usableioncount = 0
-    for (mzindex, mz) in zip(mzindices, mzvalues)
-        y = X[:, mzindex]
-        usable = .!excluded .& isfinite.(y) .& isfinite.(retentions)
-        sum(usable) ≥ windowsize || continue
-
-        adjacent = usable[1:(end - 1)] .& usable[2:end]
-        diffs = abs.(diff(y))
-        diffvalues = diffs[adjacent]
-        isempty(diffvalues) && continue
-        slope_threshold = quantile(diffvalues, slopeq)
-
-        curvature_threshold = Inf
-        if nscans ≥ 3
-            triples = usable[1:(end - 2)] .&
-                usable[2:(end - 1)] .&
-                usable[3:end]
-            curvatures = abs.(y[3:end] .- 2 .* y[2:(end - 1)] .+ y[1:(end - 2)])
-            curvvalues = curvatures[triples]
-            isempty(curvvalues) || (curvature_threshold = quantile(curvvalues, curvatureq))
+    for key in sort!(collect(keys(grouped)))
+        indices = sort(grouped[key]; by=index -> residualrecords[index].scanindex)
+        for position in 2:(length(indices) - 1)
+            left = residualrecords[indices[position - 1]]
+            center = residualrecords[indices[position]]
+            right = residualrecords[indices[position + 1]]
+            left.scanindex + 1 == center.scanindex &&
+                center.scanindex + 1 == right.scanindex || continue
+            push!(records, (
+                runindex=key[1],
+                ladderstep=key[2],
+                ionposition=key[3],
+                mzindex=Int(center.mzindex),
+                mzvalue=Float64(center.mzvalue),
+                scanindex=Int(center.scanindex),
+                retention=Float64(center.retention),
+                isfition=center.isfition,
+                level=(left.fittedintensity + center.fittedintensity +
+                    right.fittedintensity) / 3,
+                levels=(
+                    Float64(left.fittedintensity),
+                    Float64(center.fittedintensity),
+                    Float64(right.fittedintensity),
+                ),
+                slope2=Float64(center.fittedsignalslope2),
+                difference1=right.residual - center.residual,
+                difference2=right.residual - 2 * center.residual + left.residual,
+            ))
         end
-
-        accepted_for_ion = 0
-        for firstscan in 1:stride:(nscans - windowsize + 1)
-            accepted_for_ion ≥ maxwindowsperion && break
-            scanrange = firstscan:(firstscan + windowsize - 1)
-            all(@view usable[scanrange]) || continue
-
-            local_y = Float64.(@view y[scanrange])
-            local_x = Float64.(@view retentions[scanrange])
-            median(abs.(diff(local_y))) ≤ slope_threshold || continue
-            if length(local_y) ≥ 3 && isfinite(curvature_threshold)
-                local_curvature = abs.(
-                    local_y[3:end] .-
-                    2 .* local_y[2:(end - 1)] .+
-                    local_y[1:(end - 2)]
-                )
-                median(local_curvature) ≤ curvature_threshold || continue
-            end
-
-            fitted, slope = alkane_variance_flat_linear_baseline(local_x, local_y)
-            all(isfinite, fitted) && isfinite(slope) || continue
-            for (localposition, scanindex) in pairs(scanrange)
-                residual = local_y[localposition] - fitted[localposition]
-                isfinite(residual) || continue
-                fittedintensity = fitted[localposition]
-                observedintensity = local_y[localposition]
-                push!(records, (
-                    runindex=Int(run.runindex),
-                    ladderstep=0,
-                    ionposition=0,
-                    mzindex=Int(mzindex),
-                    mzvalue=Float64(mz),
-                    scanposition=Int(localposition),
-                    scanindex=Int(scanindex),
-                    retention=local_x[localposition],
-                    normalizedretention=NaN,
-                    spectrumweight=NaN,
-                    isfition=true,
-                    isinitialfition=true,
-                    fittedsignal=0.0,
-                    observedsignal=observedintensity - fittedintensity,
-                    baseline=fittedintensity,
-                    fittedintensity=fittedintensity,
-                    observedintensity=observedintensity,
-                    residual=residual,
-                    residual2=abs2(residual),
-                    normalizedfitted=NaN,
-                    normalizedresidual=NaN,
-                    fittedsignalslope=slope,
-                    fittedsignalslope2=abs2(slope),
-                ))
-            end
-            accepted_for_ion += 1
-            windowcount += 1
-        end
-        accepted_for_ion > 0 && (usableioncount += 1)
     end
-    !isempty(records) || throw(ArgumentError(
-        "flat-region variance estimation found no accepted flat windows"))
 
-    qc = (
-        status=:ok,
-        recordcount=length(records),
-        windowcount=windowcount,
-        ioncount=usableioncount,
-        requestedioncount=length(mzindices),
-        peakmargin_scans=Int(peakmargin_scans),
-        flatwindowsize=windowsize,
-        flatwindowstride=stride,
-        flat_slope_quantile=slopeq,
-        flat_curvature_quantile=curvatureq,
-    )
-
-    records, qc
+    records
 end
 
-function alkane_variance_flat_nonpeak_exclusion_mask(
-    result,
-    nscans::Integer;
-    margin_scans::Integer=5,
-)
-    excluded = falses(nscans)
-    if isnothing(result.abundanceinfo) || !hasproperty(result.abundanceinfo, :windows)
-        return excluded
-    end
+# Differences with finite values at a positive fitted intensity and a finite fitted slope.
+function alkane_variance_usable_peak_differences(records)
+    usable = [
+        record for record in records
+        if isfinite(record.level) && record.level > 0 &&
+            isfinite(record.slope2) && record.slope2 ≥ 0 &&
+            isfinite(record.difference1) && isfinite(record.difference2) &&
+            all(isfinite, record.levels)
+    ]
+    !isempty(usable) || throw(ArgumentError(
+        "no finite positive-intensity peak residual differences are available"))
 
-    margin = max(0, Int(margin_scans))
-    for stepwindows in values(result.abundanceinfo.windows)
-        for window in stepwindows
-            left = clamp(Int(window.leftindex) - margin, 1, nscans)
-            right = clamp(Int(window.rightindex) + margin, 1, nscans)
-            left ≤ right || continue
-            excluded[left:right] .= true
-        end
-    end
-
-    excluded
+    usable
 end
 
-function alkane_variance_flat_nonpeak_mzindices(
-    msm,
-    peakrecords;
-    topn::Integer=20,
-    minrecords::Integer=60,
+# The intensity range in which the noise variance grows in proportion to the intensity, found
+# from the data: the differences are grouped by intensity in doublings of the reading step;
+# per group the variance per unit intensity is the robust variance of the second differences,
+# each divided by its standard deviation predicted for slope 1 (ρ = 0 here; only the ratios
+# between groups matter). The range is the longest run of consecutive groups (each with at
+# least `minrecords` differences) whose values all lie within `tolerance` of the run's median;
+# ties go to the run with more differences.
+function alkane_variance_proportional_range(
+    records,
+    readingstep::Real;
+    tolerance::Real=0.2,
+    mingroups::Integer=3,
+    minrecords::Integer=100,
 )
-    adaptive_minrecords = min(Int(minrecords), max(3, length(peakrecords) ÷ 20))
-    topions = alkane_variance_top_mzvalues_by_peak_signal(
-        peakrecords;
-        n=topn,
-        minrecords=adaptive_minrecords,
-    )
-    if isempty(topions.mzvalues) && adaptive_minrecords > 1
-        topions = alkane_variance_top_mzvalues_by_peak_signal(
-            peakrecords;
-            n=topn,
-            minrecords=1,
+    step = Float64(readingstep)
+    groups = Dict{Int, Vector{Int}}()
+    for (index, record) in pairs(records)
+        record.level ≥ step || continue
+        push!(get!(groups, floor(Int, log2(record.level / step)), Int[]), index)
+    end
+    doublings = sort!([k for (k, indices) in groups if length(indices) ≥ minrecords])
+    perunit = [
+        alkane_variance_mad_variance(
+            records[index].difference2 /
+                sqrt(alkane_variance_difference_variances(records[index].levels, step)[2])
+            for index in groups[k]
         )
-    end
-    msm_mzvalues = Float64.(collect(rawmzvalues(msm)))
-    mzindices = Int[]
-    mzvalues = Float64[]
-    for mz in topions.mzvalues
-        index = findfirst(==(mz), msm_mzvalues)
-        isnothing(index) && continue
-        push!(mzindices, index)
-        push!(mzvalues, msm_mzvalues[index])
-    end
+        for k in doublings
+    ]
 
-    mzindices, mzvalues
-end
-
-function alkane_variance_top_mzvalues_by_peak_signal(
-    records;
-    n::Integer=20,
-    minrecords::Integer=30,
-)
-    mzvalues = Float64[]
-    totalsignal = Float64[]
-    counts = Int[]
-    for mz in sort(unique(record.mzvalue for record in records))
-        rows = [record for record in records if record.mzvalue == mz]
-        length(rows) ≥ minrecords || continue
-        push!(mzvalues, Float64(mz))
-        push!(totalsignal, sum(max(record.fittedsignal, 0.0) for record in rows))
-        push!(counts, length(rows))
+    firstgroup, lastgroup, bestcount = 0, -1, 0
+    for i in eachindex(doublings)
+        for j in i:lastindex(doublings)
+            j > i && doublings[j] != doublings[j - 1] + 1 && break
+            center = median(@view perunit[i:j])
+            center > 0 && all(value -> abs(value - center) ≤ tolerance * center,
+                @view perunit[i:j]) || continue
+            groupcount = sum(length(groups[doublings[m]]) for m in i:j)
+            longer = j - i > lastgroup - firstgroup
+            if longer || (j - i == lastgroup - firstgroup && groupcount > bestcount)
+                firstgroup, lastgroup, bestcount = i, j, groupcount
+            end
+        end
     end
-    order = sortperm(totalsignal; rev=true)
-    keep = order[1:min(Int(n), length(order))]
+    lastgroup - firstgroup + 1 ≥ mingroups || throw(ArgumentError(
+        "no run of at least $mingroups consecutive intensity doublings has a constant " *
+        "variance per unit intensity"))
+    lower = step * 2.0^doublings[firstgroup]
+    upper = step * 2.0^(doublings[lastgroup] + 1)
 
     (
-        mzvalues=mzvalues[keep],
-        totalsignal=totalsignal[keep],
-        counts=counts[keep],
+        records=[record for record in records if lower ≤ record.level < upper],
+        lower=lower,
+        upper=upper,
+        groupstarts=step .* 2.0 .^ doublings,
+        groupcounts=[length(groups[k]) for k in doublings],
+        perunitvariance=perunit,
+        chosen=firstgroup:lastgroup,
+        tolerance=Float64(tolerance),
     )
 end
 
-function alkane_variance_max_contiguous_true(mask)
-    best = 0
-    current = 0
-    for value in mask
-        if value
-            current += 1
-            best = max(best, current)
-        else
-            current = 0
+# Leaves out the differences at the steepest part of the fitted peaks, where a small shift or
+# misfit of the envelope matters most.
+function alkane_variance_select_peak_differences(
+    records;
+    slope2_keep_quantile::Real=0.75,
+)
+    !isempty(records) || throw(ArgumentError("no peak residual differences to select from"))
+    slope2 = Float64[record.slope2 for record in records]
+    sq = clamp(Float64(slope2_keep_quantile), 0.05, 1.0)
+    slope2_threshold = sq ≥ 1.0 ? Inf : quantile(slope2, sq)
+    keep = slope2 .≤ slope2_threshold
+
+    (
+        records=records[keep],
+        originalrecordcount=length(records),
+        filteredrecordcount=count(keep),
+        slope2_keep_quantile=sq,
+        slope2_threshold=slope2_threshold,
+    )
+end
+
+# The two level curves of the noise (see `fitalkanevariancemodel`): per class of `width`
+# doublings of the reading step (by the fitted level, at least q, of the centre reading) the
+# second differences of each ion's residuals at spacings 1, 2 and 3, each divided by
+# sqrt(I0 + 4I1 + I2) with I = max(fitted level, q), have robust variances U1, U2, U3;
+# g = U2 / b, ρ = (1 - U1 / U2) / mean(f) with the link factor
+# f = 4(sqrt(I0 I1) + sqrt(I1 I2)) / (I0 + 4I1 + I2) of the one-scan triples, clamped to
+# [-1/2, 1/2], and U3 / U2 is the check for longer correlation (`check`: mean over the used
+# classes, weighted by their numbers of differences). Readings at the steepest quarter of the
+# fitted peaks are left out; classes with fewer than `minrecords` differences at any spacing
+# are not used. The division assumes the same noise factor for the three readings of a
+# difference; where g changes steeply with the level and the peaks are narrow, differences on
+# the flanks mix levels and the class values are less accurate.
+function alkane_variance_level_curves(
+    residualrecords,
+    slope::Real,
+    readingstep::Real;
+    width::Real=0.5,
+    minrecords::Integer=100,
+    slope2_keep_quantile::Real=0.75,
+)
+    b = Float64(slope)
+    q = Float64(readingstep)
+    w = Float64(width)
+    slopes = Float64[record.fittedsignalslope2 for record in residualrecords
+        if isfinite(record.fittedsignalslope2)]
+    slopecut = isempty(slopes) ? Inf :
+        quantile(slopes, clamp(Float64(slope2_keep_quantile), 0.05, 1.0))
+    grouped = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
+    for (index, record) in pairs(residualrecords)
+        key = (Int(record.runindex), Int(record.ladderstep), Int(record.ionposition))
+        push!(get!(grouped, key, Int[]), index)
+    end
+
+    differences = Dict{Int, NTuple{4, Vector{Float64}}}()
+    for key in sort!(collect(keys(grouped)))
+        indices = sort(grouped[key]; by=index -> residualrecords[index].scanindex)
+        scans = [Int(residualrecords[index].scanindex) for index in indices]
+        residuals = [Float64(residualrecords[index].residual) for index in indices]
+        levels = [max(Float64(residualrecords[index].fittedintensity), q) for index in indices]
+        slope2 = [Float64(residualrecords[index].fittedsignalslope2) for index in indices]
+        n = length(indices)
+        for c in 1:n
+            slope2[c] ≤ slopecut && isfinite(levels[c]) || continue
+            target = get!(() -> (Float64[], Float64[], Float64[], Float64[]), differences,
+                floor(Int, log2(levels[c] / q) / w))
+            for k in 1:3
+                c - k ≥ 1 && c + k ≤ n && scans[c + k] - scans[c - k] == 2k || continue
+                I0, I1, I2 = levels[c - k], levels[c], levels[c + k]
+                d = residuals[c - k] - 2residuals[c] + residuals[c + k]
+                isfinite(d) && isfinite(I0) && isfinite(I2) || continue
+                push!(target[k], d / sqrt(I0 + 4I1 + I2))
+                k == 1 && push!(target[4], 4(sqrt(I0 * I1) + sqrt(I1 * I2)) / (I0 + 4I1 + I2))
+            end
         end
     end
 
-    best
+    classes = NamedTuple[]
+    for class in sort!(collect(keys(differences)))
+        d1, d2, d3, f = differences[class]
+        recordcount = min(length(d1), length(d2), length(d3))
+        U1 = alkane_variance_mad_variance(d1)
+        U2 = alkane_variance_mad_variance(d2)
+        U3 = alkane_variance_mad_variance(d3)
+        used = recordcount ≥ minrecords && b > 0 &&
+            all(value -> isfinite(value) && value > 0, (U1, U2, U3))
+        push!(classes, (
+            lower=q * 2.0^(class * w),
+            upper=q * 2.0^((class + 1) * w),
+            centre=2.0^((class + 0.5) * w),
+            count=recordcount,
+            noisefactor=b > 0 ? U2 / b : NaN,
+            rho=used ? clamp((1 - U1 / U2) / mean(f), -0.5, 0.5) : NaN,
+            check=U2 > 0 ? U3 / U2 : NaN,
+            used=used,
+        ))
+    end
+    usedclasses = [class for class in classes if class.used]
+    if isempty(usedclasses)
+        return (status=:too_few_differences, levels=[1.0], noisefactor=[1.0], rho=[0.0],
+            classes=classes, check=NaN, width=w, minrecords=Int(minrecords))
+    end
+    counts = [class.count for class in usedclasses]
+
+    (
+        status=:ok,
+        levels=[class.centre for class in usedclasses],
+        noisefactor=[class.noisefactor for class in usedclasses],
+        rho=[class.rho for class in usedclasses],
+        classes=classes,
+        check=sum(counts .* [class.check for class in usedclasses]) / sum(counts),
+        width=w,
+        minrecords=Int(minrecords),
+    )
 end
 
-function alkane_variance_flat_linear_baseline(x, y)
-    center = mean(x)
-    scale = maximum(abs.(x .- center))
-    scale = isfinite(scale) && scale > 0 ? scale : 1.0
-    xnorm = (Float64.(x) .- center) ./ scale
-    design = hcat(ones(length(xnorm)), xnorm)
-    coefficients = design \ Float64.(y)
+# Noise at low levels from the peak-free baseline of the run. At a few reading steps the
+# readings are discrete and their distribution is skewed: most lie within a step or two of
+# the level, rare excursions of several steps carry much of the variance. The median absolute
+# deviation of the level curves then measures only the core of the distribution, and the curve
+# lies too low there. Each reading of every ion is compared with the mean of its `halfwidth`
+# neighbours on either side (the reading itself left out); readings within `halfwidth` scans
+# of a peak (three consecutive readings more than three standard deviations
+# sqrt(b max(level, q)) above their level) are left out. Per class of `width` doublings of the
+# level (at least q, as in `alkane_variance_level_curves`), with x = deviation /
+# sqrt(max(level, q)): `noisefactor` = plain variance of x / b, corrected for the noise of the
+# mean (factor 1 + 1/(2 halfwidth)), and `rho` = lag-1 correlation of x (pairs of consecutive
+# kept readings, in the class of the first). Classes with fewer than `minrecords` readings are
+# left out.
+function alkane_variance_baseline_noise(
+    msm,
+    slope::Real,
+    readingstep::Real;
+    width::Real=0.5,
+    halfwidth::Integer=30,
+    minrecords::Integer=1000,
+)
+    X = rawintensities(msm)
+    b = Float64(slope)
+    q = Float64(readingstep)
+    w = Float64(width)
+    h = Int(halfwidth)
+    n = size(X, 1)
+    # per class: number, sum of x, sum of x², number of pairs, sum of x[t] x[t + 1]
+    sums = Dict{Int, NTuple{5, Float64}}()
+    level = zeros(n)
+    x = zeros(n)
+    kept = falses(n)
+    for j in axes(X, 2)
+        y = Float64.(view(X, :, j))
+        total = [0.0; cumsum(y)]
+        fill!(kept, false)
+        peak = falses(n)
+        above = 0
+        for t in (h + 1):(n - h)
+            level[t] = (total[t + h + 1] - total[t - h] - y[t]) / 2h
+            above = y[t] > level[t] + 3sqrt(b * max(level[t], q)) ? above + 1 : 0
+            above ≥ 3 && (peak[(t - 2):t] .= true)
+        end
+        nearpeak = [0; cumsum(peak)]
+        for t in (h + 1):(n - h)
+            nearpeak[min(t + h, n) + 1] - nearpeak[max(t - h, 1)] == 0 || continue
+            kept[t] = true
+            x[t] = (y[t] - level[t]) / sqrt(max(level[t], q))
+        end
+        for t in (h + 1):(n - h)
+            kept[t] || continue
+            class = floor(Int, log2(max(level[t], q) / q) / w)
+            c, s, s2, p, sp = get(sums, class, (0.0, 0.0, 0.0, 0.0, 0.0))
+            pair = t < n - h && kept[t + 1]
+            sums[class] = (c + 1, s + x[t], s2 + x[t]^2, p + pair, sp + (pair ? x[t] * x[t + 1] : 0.0))
+        end
+    end
+    classes = NamedTuple[]
+    for class in sort!(collect(keys(sums)))
+        c, s, s2, p, sp = sums[class]
+        c ≥ minrecords && p > 0 || continue
+        variance = (s2 / c - (s / c)^2) / (1 + 1 / 2h)
+        push!(classes, (
+            lower=q * 2.0^(class * w),
+            upper=q * 2.0^((class + 1) * w),
+            centre=2.0^((class + 0.5) * w),
+            count=Int(c),
+            noisefactor=variance / b,
+            rho=clamp(sp / p / (s2 / c), -0.5, 0.5),
+        ))
+    end
 
-    design * coefficients, coefficients[2] / scale
+    classes
 end
 
-function alkane_variance_fit_linear_observed_model(peakrecords, flatrecords)
-    length(peakrecords) ≥ 3 || throw(ArgumentError(
-        "at least three accepted peak residual records are required"))
-    length(flatrecords) ≥ 3 || throw(ArgumentError(
-        "at least three flat-region residual records are required"))
+# The level curves with their lowest classes from the peak-free baseline
+# (`alkane_variance_baseline_noise`, in `baseline`): from the lowest baseline class upward, as
+# long as its noise factor exceeds the curve's by more than `tolerance` (relative) and its
+# lower edge lies below `upper` (the start of the proportional range); such a class replaces
+# the curve's class with the same centre or is added below it. From the first class where the
+# two agree the curve from the peak residuals is kept: above a few reading steps its median
+# absolute deviation measures the variance, and it is free of slow drifts of the baseline.
+# The variance does not fall with the level: a replaced class takes at most the variance of
+# the class above it (a few gross excursions, single readings hundreds of counts above their
+# level, can inflate the plain variance of a sparse class many times). `lowlevel` reports the
+# baseline classes, the number of replaced classes and the upper edge of the last one (NaN if
+# none).
+function alkane_variance_low_level_curves(curves, baseline, upper::Real; tolerance::Real=0.2)
+    none = merge(curves, (lowlevel=(classes=baseline, replaced=0, upto=NaN),))
+    curves.status === :ok || return none
+    taken = NamedTuple[]
+    for class in baseline
+        class.lower < upper || break
+        g = variance_level_curve(curves.noisefactor, curves.levels, class.centre)
+        class.noisefactor > (1 + tolerance) * g || break
+        push!(taken, class)
+    end
+    isempty(taken) && return none
+    top = last(taken).centre
+    keep = findall(>(top), curves.levels)
+    levels = [class.centre for class in taken]
+    noisefactor = [class.noisefactor for class in taken]
+    # variance in units of b q: noise factor times level (in reading steps)
+    above = isempty(keep) ? Inf : curves.noisefactor[keep[1]] * curves.levels[keep[1]]
+    for k in reverse(eachindex(noisefactor))
+        noisefactor[k] = min(noisefactor[k], above / levels[k])
+        above = noisefactor[k] * levels[k]
+    end
+    merge(curves, (
+        levels=[levels; curves.levels[keep]],
+        noisefactor=[noisefactor; curves.noisefactor[keep]],
+        rho=[[class.rho for class in taken]; curves.rho[keep]],
+        lowlevel=(classes=baseline, replaced=length(taken), upto=last(taken).upper),
+    ))
+end
 
-    intercept = alkane_variance_flat_variance_anchor(flatrecords)
-    isfinite(intercept) && intercept ≥ 0 || throw(ArgumentError(
-        "flat-region residuals do not provide a finite variance anchor"))
-    intensity_offset = alkane_variance_safe_median(
-        [record.fittedintensity for record in flatrecords],
-    )
-    isfinite(intensity_offset) || throw(ArgumentError(
-        "flat-region records do not provide a finite intensity offset"))
-    robust = alkane_variance_fit_robust_intensity_slope(
-        peakrecords,
-        intercept;
-        intensity_offset=intensity_offset,
-    )
-    intensities = [
-        record.fittedintensity for record in Iterators.flatten((peakrecords, flatrecords))
-        if isfinite(record.fittedintensity)
+# Largest fitted intensity of the ladder peaks.
+function alkane_variance_calibration_intensity_max(peakrecords)
+    intensities = Float64[
+        record.fittedintensity for record in peakrecords if isfinite(record.fittedintensity)
     ]
     !isempty(intensities) || throw(ArgumentError(
         "no finite fitted intensities are available for the variance model range"))
-    model = LinearObservedIntensityVarianceModel(
-        intercept,
-        robust.slope,
-        intensity_offset,
-        0.0,
-        maximum(intensities),
-        0.0,
+
+    maximum(intensities)
+end
+
+# Variances, per unit of the slope b, of the one-scan difference y[t + 1] - y[t] and the
+# two-scan difference y[t + 1] - 2y[t] + y[t - 1] of uncorrelated noise whose variance at scan
+# i is b * max(I_i, q); `levels` are the fitted intensities at t - 1, t, t + 1. For a constant
+# level I: 2I and 6I.
+function alkane_variance_difference_variances(levels, readingstep::Real)
+    q = Float64(readingstep)
+    v0, v1, v2 = (max(Float64(level), q) for level in levels)
+
+    v2 + v1, v2 + 4v1 + v0
+end
+
+const ALKANE_VARIANCE_MAD_NORMAL_SCALE = 1.482602218505602
+
+# Robust variance of normally distributed values: the squared scaled median absolute deviation.
+function alkane_variance_mad_variance(values)
+    xs = Float64[value for value in values if isfinite(value)]
+    isempty(xs) && return NaN
+    center = median(xs)
+
+    abs2(ALKANE_VARIANCE_MAD_NORMAL_SCALE * median(abs.(xs .- center)))
+end
+
+# variance(I) = b * max(I, q): `b` is the median over equal-count intensity bins of the robust
+# variance of the standardized second differences; `q` is the reading step.
+function alkane_variance_fit_proportional_model(
+    selection,
+    readingstep::Real;
+    intensity_max::Real,
+    nbins::Integer=24,
+    minbins::Integer=5,
+)
+    records = selection.records
+    recordcount = length(records)
+    recordcount ≥ 3 || throw(ArgumentError(
+        "at least three peak residual differences are required"))
+    step = Float64(readingstep)
+    isfinite(step) && step > 0 || throw(ArgumentError(
+        "the reading step must be positive and finite"))
+
+    adaptive_minbins = min(Int(minbins), max(3, recordcount ÷ 20))
+    bins = alkane_variance_binned_difference_records(
+        records,
+        step;
+        nbins=min(Int(nbins), max(adaptive_minbins, recordcount ÷ 20)),
     )
+    finite_bins = isfinite.(bins.slope) .& (bins.slope .≥ 0)
+    sum(finite_bins) ≥ adaptive_minbins || throw(ArgumentError(
+        "too few finite intensity bins are available for the variance slope"))
+    bin_slopes = bins.slope[finite_bins]
+    slope = median(bin_slopes)
+    robust_cv = slope > 0 ? median(abs.(bin_slopes .- slope)) / slope : NaN
+    upper = Float64(intensity_max)
+    isfinite(upper) || throw(ArgumentError(
+        "the variance model range must have a finite upper intensity"))
+    model = ProportionalIntensityVarianceModel(slope, step, 0.0, upper)
 
     (
         status=:ok,
         model=model,
-        flatvarianceanchor=intercept,
-        intensity_offset=intensity_offset,
-        robustslope=robust,
+        readingstep=step,
+        robustslope=merge(
+            Base.structdiff(selection, NamedTuple{(:records,)}),
+            (
+                status=:robust_bin_median,
+                slope=slope,
+                bins=bins,
+                nbins=length(bin_slopes),
+                bin_slopes=bin_slopes,
+                b_q25=quantile(bin_slopes, 0.25),
+                b_median=slope,
+                b_q75=quantile(bin_slopes, 0.75),
+                b_robust_cv=robust_cv,
+            ),
+        ),
         intensity_min=0.0,
-        intensity_max=maximum(intensities),
+        intensity_max=upper,
     )
 end
 
-function alkane_variance_flat_variance_anchor(
-    flatrecords;
-    trim_fraction::Real=0.2,
-)
-    values = Float64[
-        record.residual2 for record in flatrecords
-        if isfinite(record.residual2) && record.residual2 ≥ 0
-    ]
-    alkane_variance_trimmed_mean(values; trim_fraction=trim_fraction)
-end
-
-function alkane_variance_fit_robust_intensity_slope(
+# Equal-count intensity bins of peak residual differences. Per bin: the robust variance of the
+# second differences, each divided by its standard deviation predicted for slope 1, i.e. the
+# variance per unit intensity (`slope`); `variance` is that times the bin's mean of max(I, q).
+function alkane_variance_binned_difference_records(
     records,
-    intercept::Real;
+    readingstep::Real;
     nbins::Integer=24,
-    trim_fraction::Real=0.2,
-    slope2_keep_quantile::Real=0.75,
-    min_intensity_quantile::Real=0.05,
-    minbins::Integer=5,
-    intensity_offset::Real=0.0,
-)
-    fixed_intercept = max(Float64(intercept), 0.0)
-    offset = Float64(intensity_offset)
-    intensity = Float64[record.fittedintensity for record in records]
-    shifted_intensity = max.(intensity .- offset, 0.0)
-    slope2 = Float64[record.fittedsignalslope2 for record in records]
-    residual2 = Float64[record.residual2 for record in records]
-    finite = isfinite.(intensity) .&
-        isfinite.(shifted_intensity) .&
-        isfinite.(slope2) .&
-        isfinite.(residual2) .&
-        (shifted_intensity .> 0) .&
-        (slope2 .≥ 0) .&
-        (residual2 .≥ 0)
-    finite_intensity = shifted_intensity[finite]
-    finite_slope2 = slope2[finite]
-    !isempty(finite_intensity) || throw(ArgumentError(
-        "no finite positive-intensity peak residual records are available"))
-
-    iq = clamp(Float64(min_intensity_quantile), 0.0, 0.90)
-    sq = clamp(Float64(slope2_keep_quantile), 0.05, 1.0)
-    intensity_threshold = quantile(finite_intensity, iq)
-    slope2_threshold = sq ≥ 1.0 ? Inf : quantile(finite_slope2, sq)
-    keep = finite .&
-        (shifted_intensity .≥ intensity_threshold) .&
-        (slope2 .≤ slope2_threshold)
-    filteredrecordcount = count(keep)
-    adaptive_minbins = min(Int(minbins), max(3, filteredrecordcount ÷ 20))
-    filteredrecordcount ≥ adaptive_minbins || throw(ArgumentError(
-        "too few residual records remain after robust slope filtering"))
-
-    filtered = records[keep]
-    bins = alkane_variance_binned_residual_records(
-        filtered;
-        nbins=min(nbins, max(adaptive_minbins, filteredrecordcount ÷ 20)),
-        trim_fraction=trim_fraction,
-    )
-    length(bins.residual2) ≥ adaptive_minbins || throw(ArgumentError(
-        "too few populated bins remain after robust slope filtering"))
-
-    bin_shifted_intensity = max.(bins.intensity .- offset, 0.0)
-    bin_slopes = max.(bins.residual2 .- fixed_intercept, 0.0) ./
-        bin_shifted_intensity
-    finite_bins = isfinite.(bin_slopes) .& (bin_slopes .≥ 0)
-    sum(finite_bins) ≥ adaptive_minbins || throw(ArgumentError(
-        "too few finite robust slope bins are available"))
-    bin_slopes = bin_slopes[finite_bins]
-    bin_shifted_intensity = bin_shifted_intensity[finite_bins]
-    bin_residual2 = bins.residual2[finite_bins]
-    bin_n = bins.n[finite_bins]
-
-    slope = median(bin_slopes)
-    prediction = fixed_intercept .+ slope .* bin_shifted_intensity
-    sse = sum(Float64.(bin_n) .* abs2.(bin_residual2 .- prediction))
-    center = median(bin_slopes)
-    robust_cv = center > 0 ? median(abs.(bin_slopes .- center)) / center : NaN
-
-    (
-        status=:robust_bin_ratio,
-        intercept=fixed_intercept,
-        slope=slope,
-        intensity_offset=offset,
-        bins=bins,
-        nbins=length(bin_slopes),
-        trim_fraction=Float64(trim_fraction),
-        filteredrecordcount=filteredrecordcount,
-        originalrecordcount=length(records),
-        slope2_keep_quantile=sq,
-        slope2_threshold=slope2_threshold,
-        min_intensity_quantile=iq,
-        intensity_threshold=intensity_threshold,
-        bin_shifted_intensity=bin_shifted_intensity,
-        bin_slopes=bin_slopes,
-        b_q25=quantile(bin_slopes, 0.25),
-        b_median=slope,
-        b_q75=quantile(bin_slopes, 0.75),
-        b_robust_cv=robust_cv,
-        weighted_sse=sse,
-    )
-end
-
-function alkane_variance_binned_residual_records(
-    records;
-    nbins::Integer=40,
-    trim_fraction::Real=0.2,
 )
     indices = Int[
         index for index in eachindex(records)
-        if isfinite(records[index].fittedintensity) &&
-            isfinite(records[index].fittedsignalslope2) &&
-            isfinite(records[index].residual2) &&
-            records[index].fittedintensity ≥ 0 &&
-            records[index].fittedsignalslope2 ≥ 0 &&
-            records[index].residual2 ≥ 0
+        if isfinite(records[index].level) &&
+            isfinite(records[index].slope2) &&
+            isfinite(records[index].difference2) &&
+            records[index].level ≥ 0
     ]
     isempty(indices) && return (
         intensity=Float64[],
         slope2=Float64[],
-        residual2=Float64[],
+        slope=Float64[],
+        variance=Float64[],
         n=Int[],
     )
 
-    sort!(indices; by=index -> records[index].fittedintensity)
+    step = Float64(readingstep)
+    sort!(indices; by=index -> records[index].level)
     bin_count = min(max(1, Int(nbins)), length(indices))
     edges = round.(Int, range(1, length(indices) + 1; length=bin_count + 1))
     intensity_bins = Float64[]
     slope2_bins = Float64[]
-    residual2_bins = Float64[]
+    slope_bins = Float64[]
+    variance_bins = Float64[]
     n_bins = Int[]
 
     for bin in 1:bin_count
         lo = edges[bin]
         hi = edges[bin + 1] - 1
         hi < lo && continue
-        idx = indices[lo:hi]
-        push!(intensity_bins, mean(record.fittedintensity for record in records[idx]))
-        push!(slope2_bins, mean(record.fittedsignalslope2 for record in records[idx]))
-        push!(residual2_bins, alkane_variance_trimmed_mean(
-            [record.residual2 for record in records[idx]];
-            trim_fraction=trim_fraction,
-        ))
-        push!(n_bins, length(idx))
+        rows = records[indices[lo:hi]]
+        slope = alkane_variance_mad_variance(
+            row.difference2 / sqrt(alkane_variance_difference_variances(row.levels, step)[2])
+            for row in rows
+        )
+        push!(intensity_bins, mean(row.level for row in rows))
+        push!(slope2_bins, mean(row.slope2 for row in rows))
+        push!(slope_bins, slope)
+        push!(variance_bins, slope * mean(max(row.level, step) for row in rows))
+        push!(n_bins, length(rows))
     end
 
     (
         intensity=intensity_bins,
         slope2=slope2_bins,
-        residual2=residual2_bins,
+        slope=slope_bins,
+        variance=variance_bins,
         n=n_bins,
     )
 end
 
-function alkane_variance_lag1_autocorrelation(
-    records,
-    model::LinearObservedIntensityVarianceModel;
-    trim_fraction::Real=0.05,
-)
-    grouped = Dict{Tuple{Int, Int, Int}, Vector{NamedTuple}}()
-    for record in records
-        key = (Int(record.runindex), Int(record.ladderstep), Int(record.mzindex))
-        push!(get!(grouped, key, NamedTuple[]), record)
-    end
-
-    left = Float64[]
-    right = Float64[]
-    tracecount = 0
-    for rows in values(grouped)
-        length(rows) ≥ 2 || continue
-        sort!(rows; by=row -> row.scanindex)
-        trace_has_pair = false
-        for index in 1:(length(rows) - 1)
-            rows[index + 1].scanindex == rows[index].scanindex + 1 || continue
-            z1 = alkane_variance_standardized_residual(rows[index], model)
-            z2 = alkane_variance_standardized_residual(rows[index + 1], model)
-            isfinite(z1) && isfinite(z2) || continue
-            push!(left, z1)
-            push!(right, z2)
-            trace_has_pair = true
-        end
-        trace_has_pair && (tracecount += 1)
-    end
-
-    paircount = length(left)
-    if paircount < 3
-        return (
-            rho=0.0,
-            status=:too_few_pairs,
-            source=:flat_nonpeak,
-            paircount=paircount,
-            tracecount=tracecount,
-            trim_fraction=Float64(trim_fraction),
-        )
-    end
-
-    keep = trues(paircount)
-    trim = clamp(Float64(trim_fraction), 0.0, 0.49)
-    if trim > 0 && paircount ≥ 4
-        score = max.(abs.(left), abs.(right))
-        threshold = quantile(score, 1 - trim)
-        keep .= score .≤ threshold
-    end
-    x = left[keep]
-    y = right[keep]
-    if length(x) < 3
-        return (
-            rho=0.0,
-            status=:too_few_pairs_after_trimming,
-            source=:flat_nonpeak,
-            paircount=length(x),
-            tracecount=tracecount,
-            trim_fraction=trim,
-        )
-    end
-
-    denominator = sqrt(sum(abs2, x) * sum(abs2, y))
-    rho = denominator > 0 ? sum(x .* y) / denominator : 0.0
-    rho = clamp(rho, -0.999999, 0.999999)
-
-    (
-        rho=Float64(rho),
-        status=:ok,
-        source=:flat_nonpeak,
-        paircount=length(x),
-        tracecount=tracecount,
-        trim_fraction=trim,
-    )
-end
-
-function alkane_variance_standardized_residual(
-    record,
-    model::LinearObservedIntensityVarianceModel,
-)
-    variance = varpred(record.fittedintensity, model)
-    isfinite(variance) && variance > 0 || return NaN
-
-    record.residual / sqrt(variance)
-end
-
-function alkane_variance_run_qc(run, flatqc, variancefit)
+function alkane_variance_run_qc(run, variancefit)
     reasons = Symbol[]
     keptpeakcount = length(run.peakqc.includedladdersteps)
     excludedpeakcount = length(run.peakqc.excludedladdersteps)
     peakrecordcount = length(run.residualrecords)
-    flatrecordcount = flatqc.recordcount
     keptpeakcount ≥ 1 || push!(reasons, :too_few_kept_peaks)
     peakrecordcount ≥ 3 || push!(reasons, :too_few_peak_records)
-    flatrecordcount ≥ 3 || push!(reasons, :too_few_flat_records)
     alkane_variance_excluded_peak_fraction(run.peakqc) ≤ 0.50 ||
         push!(reasons, :too_many_excluded_peaks)
     model = variancefit.model
-    isfinite(model.intercept) && model.intercept ≥ 0 ||
-        push!(reasons, :invalid_intercept)
     isfinite(model.slope) && model.slope ≥ 0 ||
         push!(reasons, :invalid_slope)
-    isfinite(model.intensity_offset) ||
-        push!(reasons, :invalid_intensity_offset)
-    isfinite(model.rho_lag1) && abs(model.rho_lag1) < 1 ||
-        push!(reasons, :invalid_lag1)
+    curves = variancefit.levelcurves
 
     (
         accept=isempty(reasons),
         status=isempty(reasons) ? :ok : :rejected,
         reasons=Tuple(reasons),
         error=nothing,
-        flatrecordcount=flatrecordcount,
-        flatwindowcount=flatqc.windowcount,
-        flationcount=flatqc.ioncount,
         peakrecordcount=peakrecordcount,
+        differencecount=variancefit.robustslope.filteredrecordcount,
         keptpeakcount=keptpeakcount,
         excludedpeakcount=excludedpeakcount,
         excludedfraction=alkane_variance_excluded_peak_fraction(run.peakqc),
         intensity_min=model.intensity_min,
         intensity_max=model.intensity_max,
-        flatvarianceanchor=variancefit.flatvarianceanchor,
-        intensity_offset=variancefit.intensity_offset,
+        readingstep=variancefit.readingstep,
+        proportionalrange=(variancefit.proportionalrange.lower,
+            variancefit.proportionalrange.upper),
         robustslope=model.slope,
         robustslope_q25=variancefit.robustslope.b_q25,
         robustslope_q75=variancefit.robustslope.b_q75,
         robustslope_cv=variancefit.robustslope.b_robust_cv,
-        lag1=model.rho_lag1,
-        lag1paircount=variancefit.lag1.paircount,
-        lag1tracecount=variancefit.lag1.tracecount,
-    )
-end
-
-function alkane_variance_empty_flat_qc()
-    (
-        status=:failed,
-        recordcount=0,
-        windowcount=0,
-        ioncount=0,
-        requestedioncount=0,
-        peakmargin_scans=5,
-        flatwindowsize=17,
-        flatwindowstride=17,
-        flat_slope_quantile=0.35,
-        flat_curvature_quantile=0.50,
+        levelcurvestatus=curves.status,
+        levelclasscount=length(model.levels),
+        longerlinkcheck=curves.check,
+        lowlevelclasses=curves.lowlevel.replaced,
+        lowlevelupto=curves.lowlevel.upto,
     )
 end
 
 function alkane_variance_excluded_peak_fraction(peakqc)
     total = length(peakqc.includedladdersteps) + length(peakqc.excludedladdersteps)
     total == 0 ? 1.0 : length(peakqc.excludedladdersteps) / total
-end
-
-function alkane_variance_trimmed_mean(values; trim_fraction::Real=0.2)
-    xs = sort(Float64[value for value in values if isfinite(value)])
-    isempty(xs) && return NaN
-    trim = clamp(Float64(trim_fraction), 0.0, 0.49)
-    n = length(xs)
-    k = floor(Int, trim * n)
-    lo = min(k + 1, n)
-    hi = max(n - k, lo)
-
-    mean(@view xs[lo:hi])
-end
-
-function alkane_variance_safe_median(values)
-    finite = Float64[value for value in values if isfinite(value)]
-    isempty(finite) && return NaN
-
-    median(finite)
 end
 
 function alkane_variance_peak_fitted_signal_slope(

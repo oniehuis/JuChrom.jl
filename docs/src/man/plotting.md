@@ -117,3 +117,10 @@ fig = tictrace(
 The TIC line is converted to `intensityunit` before plotting, and ladder-step retentions
 are converted to `retentionunit`. The fitted baseline is hidden by default; pass
 `baseline=true` to show it.
+
+## Variance models
+
+`plot(model)` draws the noise factor `g` and the lag-1 correlation `ρ` of a
+[`ProportionalIntensityVarianceModel`](@ref) against the intensity, with the measured
+class-centre values as markers and the interpolated curves as lines. See
+[Diagnostic plot](variance_model.md#Diagnostic-plot) for the keywords and an example.

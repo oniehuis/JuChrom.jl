@@ -25,7 +25,7 @@ end
 
 Base.parent(vmsm::_UncheckedVarianceMassScanMatrix) = vmsm.msm
 
-@testset "binretentions(vmsm::AbstractVarianceMassScanMatrix, rgrid, rho_lag1)" begin
+@testset "binretentions(vmsm::AbstractVarianceMassScanMatrix, rgrid, rho)" begin
     rets = [0.0, 0.5, 1.0] .* u"s"
     mzs = [100.0, 101.0]
     ints = [2 4; 6 8; 10 12] .* u"pA"
@@ -70,7 +70,7 @@ Base.parent(vmsm::_UncheckedVarianceMassScanMatrix) = vmsm.msm
     @test JuChrom.rawintensities(binned_attached_vars) ≈ JuChrom.rawintensities(binned)
     @test rawvariances(binned_attached_vars) ≈ rawvariances(binned)
 
-    _, unitful_empty_avg, unitful_empty_vars = JuChrom._binretention_trace(
+    _, unitful_empty_avg, unitful_empty_vars = JuChrom.binretentiontrace(
         [0.25]u"s",
         [2.0]u"pA",
         [0.0, 1.0, 2.0]u"s",
@@ -80,7 +80,7 @@ Base.parent(vmsm::_UncheckedVarianceMassScanMatrix) = vmsm.msm
     @test unitful_empty_avg[2] == 0.0u"pA"
     @test unitful_empty_vars[2] == Inf * u"pA"^2
 
-    _, unitless_empty_avg, unitless_empty_vars = JuChrom._binretention_trace(
+    _, unitless_empty_avg, unitless_empty_vars = JuChrom.binretentiontrace(
         [0.25],
         [2.0],
         [0.0, 1.0, 2.0],
@@ -104,13 +104,13 @@ Base.parent(vmsm::_UncheckedVarianceMassScanMatrix) = vmsm.msm
     @test_throws ArgumentError binretentions(vmsm_unitless, rgrid)
     @test_throws ArgumentError binretentions(vmsm, rgrid_unitless)
     @test_throws Unitful.DimensionError binretentions(vmsm, bad_grid)
-    @test_throws Unitful.DimensionError JuChrom._binretention_trace(
+    @test_throws Unitful.DimensionError JuChrom.binretentiontrace(
         [0.0, 0.5]u"s",
         [1.0, 2.0],
         [0.0, 1.0]u"kg",
         [0.2, 0.2],
     )
-    @test_throws ArgumentError JuChrom._binretention_trace(
+    @test_throws ArgumentError JuChrom.binretentiontrace(
         [0.25]u"s",
         [2.0]u"pA",
         [0.0, 1.0]u"s",
@@ -124,8 +124,64 @@ Base.parent(vmsm::_UncheckedVarianceMassScanMatrix) = vmsm.msm
     @test_throws MethodError binretentions(
         msm,
         rgrid,
-        LinearObservedIntensityVarianceModel(0.1, 0.0, 0.0, 12.0, 0.0),
+        ProportionalIntensityVarianceModel(0.1, 1.0, 0.0, 12.0),
     )
+end
+
+@testset "binretentions with lag-1 correlation of consecutive scans" begin
+    # Three scans per bin with equal variances: (v/n)(1 + 2ρ(n - 1)/n).
+    rets = collect(0.0:0.5:2.5)
+    rgrid = RetentionGrid([0.0, 1.5, 3.0], 1.5, nothing, 1e-8, 0.0, 3.0)
+    ints = [1.0 10.0; 2.0 20.0; 3.0 30.0; 4.0 40.0; 5.0 50.0; 6.0 60.0]
+    vmsm = VarianceMassScanMatrix(MassScanMatrix(rets, [100.0, 101.0], ints), fill(0.6, 6, 2))
+    uncorrelated = rawvariances(binretentions(vmsm, rgrid))
+    @test uncorrelated ≈ fill(0.2, 2, 2)
+    scalar = rawvariances(binretentions(vmsm, rgrid, 0.3))
+    @test scalar ≈ fill(0.2 * (1 + 2 * 0.3 * 2 / 3), 2, 2)
+    perion = rawvariances(binretentions(vmsm, rgrid, [0.0, -0.3]))
+    @test perion[:, 1] ≈ [0.2, 0.2]
+    @test perion[:, 2] ≈ fill(0.2 * (1 - 2 * 0.3 * 2 / 3), 2)
+    # Matrix: entry [k, j] links scans k and k + 1; the pair 3–4 crosses the bin edge.
+    rho = [0.1 0.0; 0.2 0.0; 0.5 0.0; 0.3 0.0; 0.4 0.0; 0.0 0.0]
+    matrix = rawvariances(binretentions(vmsm, rgrid, rho))
+    @test matrix[1, 1] ≈ (0.6 / 3) * (1 + 2 * (0.1 + 0.2) / 3)
+    @test matrix[2, 1] ≈ (0.6 / 3) * (1 + 2 * (0.3 + 0.4) / 3)
+    @test matrix[:, 2] ≈ [0.2, 0.2]
+    @test rawintensities(binretentions(vmsm, rgrid, rho)) ≈ rawintensities(binretentions(vmsm, rgrid))
+
+    # Unequal variances: equal weights, var = (Σ v_k + 2 Σ ρ_k sqrt(v_k v_k+1)) / n².
+    _, unequalavg, unequal = JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0],
+        [1.0, 4.0]; rho=[0.4, 0.0])
+    @test only(unequalavg) ≈ 1.5
+    @test only(unequal) ≈ (1.0 + 4.0 + 2 * 0.4 * sqrt(1.0 * 4.0)) / 4
+    # Scans outside the grid are skipped and link to nothing.
+    _, outsideavg, outside = JuChrom.binretentiontrace([-0.5, 0.0, 0.5, 1.5],
+        [9.0, 1.0, 2.0, 9.0], [0.0, 1.0], [1.0, 1.0, 4.0, 1.0]; rho=0.4)
+    @test only(outsideavg) ≈ 1.5
+    @test only(outside) ≈ (1.0 + 4.0 + 2 * 0.4 * 2.0) / 4
+    _, unitfulavg, unitful = JuChrom.binretentiontrace([0.0, 0.5]u"s", [1.0, 2.0]u"pA",
+        [0.0, 1.0]u"s", [1.0, 4.0]u"pA^2"; rho=0.4, zero_threshold=1e-8u"pA^2")
+    @test only(unitfulavg) ≈ 1.5u"pA"
+    @test only(unitful) ≈ (1.0 + 4.0 + 2 * 0.4 * 2.0) / 4 * u"pA^2"
+    # Variances below the threshold are raised to it.
+    _, _, floored = JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0], [0.0, 4.0];
+        zero_threshold=1.0)
+    @test only(floored) ≈ (1.0 + 4.0) / 4
+
+    # rhopred of a model gives the matrix; correlations must lie in [-1/2, 1/2].
+    model = ProportionalIntensityVarianceModel(1.0, 1.0, 0.0, 100.0, [2.0, 40.0], [1.0, 1.0],
+        [0.0, 0.4])
+    predicted = rhopred(parent(vmsm), model)
+    @test size(predicted) == size(ints)
+    @test rawvariances(binretentions(vmsm, rgrid, predicted)) ≈
+        rawvariances(binretentions(vmsm, rgrid, Matrix(predicted)))
+    @test_throws ArgumentError binretentions(vmsm, rgrid, 0.6)
+    @test_throws ArgumentError binretentions(vmsm, rgrid, [0.0, NaN])
+    @test_throws ArgumentError binretentions(vmsm, rgrid, [0.0, 0.0, 0.0])
+    @test_throws ArgumentError binretentions(vmsm, rgrid, zeros(5, 2))
+    @test_throws ArgumentError binretentions(vmsm, rgrid, fill(-0.7, 6, 2))
+    @test_throws ArgumentError JuChrom.binretentiontrace([0.0, 0.5], [1.0, 2.0], [0.0, 1.0],
+        [1.0, 1.0]; rho=[0.1])
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
