@@ -1,8 +1,10 @@
 using Test
+using Random
+using Statistics
 using Unitful
 using JuChrom
 
-function _alkane_variance_entrypoint_inputs()
+function alkanevarianceentrypointinputs()
     intensities = reshape([10.0, 20.0], 2, 1)
     msm = MassScanMatrix([1.0, 2.0], [57.0], intensities)
     variances = ones(2, 1)
@@ -26,7 +28,94 @@ function _alkane_variance_entrypoint_inputs()
     msm, result
 end
 
-function _alkane_variance_mass_spectrum_inputs(; baseline=false)
+# Residual records of `peakcount` synthetic single-ion peaks (41 scans each) whose noise
+# variance is b * I from `knee` upward and b * I * (I / knee) below, so that low intensities
+# have less variance than in proportion to the intensity. `rho` is the lag-1 correlation of the
+# noise: reaching only the next scan (moving average of two innovations) or, with `ar=true`,
+# an AR(1) correlation that also reaches further scans.
+function alkanevariancesyntheticresiduals(
+    rng;
+    peakcount=10_000,
+    b=8.0,
+    knee=24.0,
+    rho=0.0,
+    ar=false,
+    baseline=0.5,
+)
+    theta = iszero(rho) || ar ? 0.0 : (1 - sqrt(1 - 4rho^2)) / (2rho)
+    profile = exp.(-0.5 .* abs2.(((1:41) .- 21) ./ 3))
+    derivative = -(((1:41) .- 21) ./ 9) .* profile
+    heights = exp.(range(log(100.0), log(100_000.0); length=peakcount))
+    records = NamedTuple[]
+    for (peak, height) in pairs(heights)
+        z = randn(rng)
+        previous = randn(rng)
+        for scan in 1:41
+            if ar
+                scan > 1 && (z = rho * z + sqrt(1 - rho^2) * randn(rng))
+            else
+                innovation = randn(rng)
+                z = (innovation + theta * previous) / sqrt(1 + theta^2)
+                previous = innovation
+            end
+            level = baseline + height * profile[scan]
+            variance = b * level * min(level / knee, 1.0)
+            push!(records, (
+                runindex=1,
+                ladderstep=8,
+                ionposition=peak,
+                mzindex=1,
+                mzvalue=100.0,
+                scanindex=scan,
+                retention=Float64(scan),
+                isfition=true,
+                fittedintensity=level,
+                residual=sqrt(variance) * z,
+                fittedsignalslope2=abs2(height * derivative[scan]),
+            ))
+        end
+    end
+
+    records
+end
+
+# Poisson-distributed count with mean λ (Knuth's method; small λ only).
+function alkanevariancepoisson(rng, λ)
+    limit = exp(-λ)
+    k = 0
+    p = rand(rng)
+    while p > limit
+        k += 1
+        p *= rand(rng)
+    end
+    k
+end
+
+# Readings of a flat baseline at a few reading steps (one count): counts with mean 1.8 plus
+# rare excursions of `pulse` counts (probability 0.02), so that the median absolute deviation
+# sees only the core while the variance is 1.8 + 0.02 · 0.98 · pulse² (≈ 6.2 for 15).
+function alkanevarianceskewedmsm(rng; scans=6000, ions=2, pulse=15.0)
+    counts = [alkanevariancepoisson(rng, 1.8) + (rand(rng) < 0.02 ? pulse : 0.0)
+        for _ in 1:scans, _ in 1:ions]
+    MassScanMatrix(collect(1.0:scans), u"s", collect(100.0:(99.0 + ions)), nothing,
+        Float64.(counts), nothing)
+end
+
+# Used level classes of a fit with at least `mincount` differences at every spacing.
+alkanevariancewellfilled(fit, mincount) =
+    [class for class in fit.variancefit.levelcurves.classes if class.used && class.count ≥ mincount]
+
+# Intensities whose readings of every ion lie on a grid of `step`.
+alkanevariancestepmsm(step; largest=4step) = MassScanMatrix(
+    [1.0, 2.0, 3.0],
+    u"s",
+    [100.0, 101.0],
+    nothing,
+    [step 2step; 2step 3step; largest step],
+    nothing,
+)
+
+function alkanevariancemassspectruminputs(; baseline=false)
     retentions = collect(1.0:41.0)
     mzs = [100.0, 101.0, 102.0, 103.0]
     truepeakretention = 21.25
@@ -200,34 +289,7 @@ function _alkane_variance_mass_spectrum_inputs(; baseline=false)
     raw, signal, result
 end
 
-function _alkane_variance_result_with_abundance_window(result, window)
-    abundanceinfo = result.abundanceinfo
-    replacement = AlkaneAbundanceInfo(
-        copy(abundanceinfo.abundances),
-        copy(abundanceinfo.abundancevariances),
-        Dict(Int(window.ladderstep) => [window]),
-        abundanceinfo.settings,
-    )
-
-    AlkaneSeriesResult(
-        result.success,
-        result.status,
-        result.standard,
-        result.variances,
-        result.varianceinfo,
-        result.baselineinfo,
-        result.channelinfo,
-        replacement,
-        result.molecularioninfo,
-        result.pathinfo,
-        result.apexinfo,
-        result.additioninfo,
-        result.datainfo,
-        result.retentionunit,
-    )
-end
-
-struct _AlkaneVarianceTestApex <: JuChrom.AbstractAlkaneLadderApex
+struct AlkaneVarianceTestApex <: JuChrom.AbstractAlkaneLadderApex
     ladderstep::Int
     fit
     success::Bool
@@ -238,13 +300,13 @@ struct _AlkaneVarianceTestApex <: JuChrom.AbstractAlkaneLadderApex
     good_for_calibration::Bool
 end
 
-function _AlkaneVarianceTestApex(
+function AlkaneVarianceTestApex(
     ladderstep::Integer,
     fit;
     success::Bool=true,
     good_for_calibration::Bool=true,
 )
-    _AlkaneVarianceTestApex(
+    AlkaneVarianceTestApex(
         Int(ladderstep),
         fit,
         success,
@@ -256,84 +318,86 @@ function _AlkaneVarianceTestApex(
     )
 end
 
+@testset "low-level noise from the peak-free baseline" begin
+    rng = Random.MersenneTwister(20261230)
+    b = 8.0
+    # Gaussian noise of variance b · 100 at a level of 100: g = 1, no correlation.
+    gaussian = 100.0 .+ sqrt(800.0) .* randn(rng, 6000, 1)
+    msm = MassScanMatrix(collect(1.0:6000), u"s", [100.0], nothing, gaussian, nothing)
+    classes = JuChrom.alkane_variance_baseline_noise(msm, b, 1.0)
+    main = classes[argmax([class.count for class in classes])]
+    @test main.lower ≤ 100 < main.upper
+    @test main.centre == 2.0^((floor(Int, 2log2(100)) + 0.5) / 2)
+    @test isapprox(main.noisefactor, 1.0; rtol=0.1)
+    @test abs(main.rho) ≤ 0.05
+    @test sum(class.count for class in classes) ≤ 6000 - 60
+    # A peak takes its readings and those within 30 scans of it out; the rest is unchanged.
+    peaked = copy(gaussian)
+    peaked[3001:3020, 1] .+= 5000 .* exp.(-0.5 .* abs2.(((1:20) .- 10.5) ./ 3))
+    peakclasses = JuChrom.alkane_variance_baseline_noise(
+        MassScanMatrix(collect(1.0:6000), u"s", [100.0], nothing, peaked, nothing), b, 1.0)
+    @test sum(class.count for class in peakclasses) ≤ sum(class.count for class in classes) - 65
+    peakmain = peakclasses[argmax([class.count for class in peakclasses])]
+    @test isapprox(peakmain.noisefactor, main.noisefactor; rtol=0.05)
+    # Skewed counts at about 2.1 reading steps: the plain variance (≈ 6.2) is recovered, far
+    # above what the median absolute deviation gives.
+    skewed = alkanevarianceskewedmsm(rng; ions=3)
+    lowclasses = JuChrom.alkane_variance_baseline_noise(skewed, b, 1.0)
+    level = mean(rawintensities(skewed))
+    lowmain = lowclasses[argmax([class.count for class in lowclasses])]
+    @test isapprox(lowmain.noisefactor * b * level, 6.2; rtol=0.2)
+    deviations = vec(rawintensities(skewed)) .- level
+    @test lowmain.noisefactor * b * level > 1.8JuChrom.alkane_variance_mad_variance(deviations)
+    # Too few readings leave no class.
+    @test isempty(JuChrom.alkane_variance_baseline_noise(msm, b, 1.0; minrecords=10_000))
+
+    # Merging into the level curves: from the lowest class up while the baseline lies more
+    # than 20 % above the curve, then the curve.
+    centres = [2.0^((k + 0.5) / 2) for k in 0:4]
+    baseline = [(lower=centres[k] / 2^0.25, upper=centres[k] * 2^0.25, centre=centres[k],
+        count=2000, noisefactor=g, rho=-0.02) for (k, g) in enumerate((0.3, 0.3, 0.35, 0.52, 0.9))]
+    curves = (status=:ok, levels=centres[2:5], noisefactor=[0.05, 0.1, 0.5, 0.6],
+        rho=[0.0, 0.0, 0.1, 0.1], check=1.0)
+    merged = JuChrom.alkane_variance_low_level_curves(curves, baseline, 100.0)
+    @test merged.levels == centres
+    @test merged.noisefactor == [0.3, 0.3, 0.35, 0.5, 0.6]
+    @test merged.rho == [-0.02, -0.02, -0.02, 0.1, 0.1]
+    @test merged.lowlevel.replaced == 3
+    @test merged.lowlevel.upto == baseline[3].upper
+    @test merged.lowlevel.classes === baseline
+    @test merged.check == 1.0
+    # Not beyond the start of the proportional range.
+    capped = JuChrom.alkane_variance_low_level_curves(curves, baseline, baseline[2].lower)
+    @test capped.lowlevel.replaced == 1
+    @test capped.levels == [centres[1]; centres[2:5]]
+    # ... and its variance at most that of the class above it.
+    @test capped.noisefactor ≈ [0.05centres[2] / centres[1], 0.05, 0.1, 0.5, 0.6]
+    # A class inflated by a few gross excursions is limited by the class above it, also
+    # among the replaced classes.
+    inflated = [merge(class, (noisefactor=g,))
+        for (class, g) in zip(baseline, (40.0, 0.6, 0.35, 0.52, 0.9))]
+    limited = JuChrom.alkane_variance_low_level_curves(curves, inflated, 100.0)
+    @test limited.lowlevel.replaced == 3
+    @test limited.noisefactor ≈
+        [0.35centres[3] / centres[1], 0.35centres[3] / centres[2], 0.35, 0.5, 0.6]
+    @test issorted(limited.noisefactor .* limited.levels)
+    # Nothing to replace: agreement at the lowest class, no baseline, or no usable curve.
+    agreeing = [merge(baseline[2], (noisefactor=0.055,))]
+    for unchanged in (
+        JuChrom.alkane_variance_low_level_curves(curves, agreeing, 100.0),
+        JuChrom.alkane_variance_low_level_curves(curves, NamedTuple[], 100.0),
+        JuChrom.alkane_variance_low_level_curves(merge(curves, (status=:too_few_differences,)),
+            baseline, 100.0),
+    )
+        @test unchanged.levels == curves.levels
+        @test unchanged.noisefactor == curves.noisefactor
+        @test unchanged.lowlevel.replaced == 0
+        @test isnan(unchanged.lowlevel.upto)
+    end
+end
+
 @testset "fitalkanevariancemodel entry point" begin
-    @test JuChrom.vif(1, 2) == JuChrom.vif(1.0, 2)
-
-    oldmodel = JuChrom.LinearObservedIntensityVarianceModel(10.0, 2.0, 0.0, 100.0, 0.0)
-    @test oldmodel.intensity_offset == 0.0
-    @test varpred(5.0, oldmodel) == 20.0
-
-    offsetmodel = JuChrom.LinearObservedIntensityVarianceModel(
-        10.0,
-        2.0,
-        5.0,
-        0.0,
-        100.0,
-        0.0,
-    )
-    @test offsetmodel.intensity_offset == 5.0
-    @test varpred(4.0, offsetmodel) == 10.0
-    @test varpred(5.0, offsetmodel) == 10.0
-    @test varpred(8.0, offsetmodel) == 16.0
-    @test JuChrom.linear_variance_intensity_delta(8, offsetmodel.intensity_offset) === 3.0
-    @test JuChrom.linear_variance_intensity_delta(4, offsetmodel.intensity_offset) === 0.0
-    @test varpred([-1.0, 5.0, 8.0], offsetmodel) == [10.0, 10.0, 16.0]
-    @test varpred.([4.0, 8.0], offsetmodel) == [10.0, 16.0]
-    @test varpred(101.0, offsetmodel; extrapolation=:allow) == 202.0
-    @test_logs (:warn, r"outside the calibrated range") varpred(
-        101.0,
-        offsetmodel;
-        extrapolation=:warn,
-    )
-    @test_throws ArgumentError varpred(101.0, offsetmodel; extrapolation=:throw)
-    @test_throws ArgumentError varpred([-1.0, 101.0], offsetmodel; extrapolation=:throw)
-    @test_throws ArgumentError varpred(
-        8.0,
-        offsetmodel;
-        extrapolation=:unknown,
-    )
-    @test isempty(JuChrom.alkane_variance_calibration_range_values([8.0u"pA"], offsetmodel))
-
-    unitmodel = JuChrom.LinearObservedIntensityVarianceModel(
-        10.0u"pA^2",
-        2.0u"pA",
-        5.0u"pA",
-        0.0,
-        100.0,
-        0.0,
-    )
-    @test varpred(8.0u"pA", unitmodel) == 16.0u"pA^2"
-    @test varpred(8.0u"pA", unitmodel; varfloor=12.0u"pA^2") == 16.0u"pA^2"
-    @test_throws Unitful.DimensionError varpred(
-        8.0u"pA",
-        unitmodel;
-        varfloor=1.0u"s",
-    )
-    @test_throws ArgumentError varpred(101.0u"pA", unitmodel; extrapolation=:throw)
-    unitmsm = MassScanMatrix(
-        [1.0, 2.0]u"s",
-        [100.0],
-        reshape([8.0, 9.0], 2, 1)u"pA",
-    )
-    @test rawvariances(varpred(unitmsm, unitmodel)) == [16.0; 18.0;;]
-    @test_throws Unitful.DimensionError JuChrom.LinearObservedIntensityVarianceModel(
-        1.0,
-        1.0u"pA",
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-    )
-    @test_throws Unitful.DimensionError JuChrom.LinearObservedIntensityVarianceModel(
-        1.0,
-        1.0,
-        0.0u"pA",
-        0.0,
-        1.0,
-        0.0,
-    )
-
-    raw, signal, result = _alkane_variance_mass_spectrum_inputs(; baseline=true)
+    raw, signal, result = alkanevariancemassspectruminputs(; baseline=true)
     prepared = JuChrom.alkane_variance_prepare_peak_inputs(
         merge(
             JuChrom.alkane_variance_validated_run(raw, result, Int[]),
@@ -354,53 +418,173 @@ end
     @test all(record -> record.runindex == 7, prepared.residualrecords)
     @test all(record -> record.ladderstep == 8, prepared.residualrecords)
 
+    # The single noiseless test peak has too few residual differences for the proportional
+    # range: the model fit fails with a clear reason, the peak fits are kept.
     fit = fitalkanevariancemodel(raw, result)
     @test fit isa AlkaneVarianceFit
-    @test fit.success
-    @test fit.status === :ok
-    @test fit.model isa JuChrom.LinearObservedIntensityVarianceModel
-    modeldisplay = sprint(io -> show(io, MIME"text/plain"(), fit.model))
-    @test occursin("LinearObservedIntensityVarianceModel", modeldisplay)
+    @test !fit.success
+    @test fit.status === :failed
+    @test isnothing(fit.model)
+    @test :variance_model_fit_failed in fit.qc.reasons
+    @test occursin("consecutive intensity doublings", fit.qc.error)
+    @test fit.settings == (fitioncount=5,)
+
+    # Model fit on synthetic peak residuals with known noise (variance b * I from 32 reading
+    # steps upward, less below; uncorrelated).
+    rng = Random.MersenneTwister(20261229)
+    trueb, truestep = 8.0, 0.75
+    syntheticrun = merge(prepared, (
+        msm=alkanevariancestepmsm(truestep; largest=120_000.0),
+        residualrecords=alkanevariancesyntheticresiduals(rng; b=trueb, knee=32truestep),
+    ))
+    modelfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(syntheticrun))
+    @test modelfit.success
+    @test modelfit.status === :ok
+    @test modelfit.model isa ProportionalIntensityVarianceModel
+    modeldisplay = sprint(io -> show(io, MIME"text/plain"(), modelfit.model))
+    @test occursin("ProportionalIntensityVarianceModel", modeldisplay)
     @test occursin("variance(I)", modeldisplay)
-    fitdisplay = sprint(io -> show(io, MIME"text/plain"(), fit))
+    @test occursin("noise factor g", modeldisplay)
+    @test occursin("lag-1 correlation", modeldisplay)
+    fitdisplay = sprint(io -> show(io, MIME"text/plain"(), modelfit))
     @test occursin("AlkaneVarianceFit", fitdisplay)
     @test occursin("success: true", fitdisplay)
     @test !occursin("status: ok", fitdisplay)
     @test occursin("model:", fitdisplay)
     @test occursin("range:", fitdisplay)
+    @test occursin("proportional to intensity in [", fitdisplay)
     @test occursin("data:", fitdisplay)
     @test occursin("diagnostics:", fitdisplay)
-    @test occursin("lag1 rho", fitdisplay)
+    @test occursin("level curves:", fitdisplay)
+    @test occursin("longer-link check U3/U2", fitdisplay)
     @test !occursin("residualrecords", fitdisplay)
-    @test occursin("AlkaneVarianceFit(", sprint(show, fit))
-    @test fit.model.intercept ≥ 0
-    @test fit.model.slope ≥ 0
-    @test isfinite(fit.model.intensity_offset)
-    @test fit.model.intensity_min == 0.0
-    @test fit.model.intensity_max > fit.model.intensity_min
-    @test abs(fit.model.rho_lag1) < 1
-    predicted_variances = varpred(raw, fit.model)
+    @test occursin("AlkaneVarianceFit(", sprint(show, modelfit))
+    @test isapprox(modelfit.model.slope, trueb; rtol=0.03)
+    @test modelfit.model.readingstep == truestep
+    @test modelfit.model.intensity_min == 0.0
+    @test modelfit.model.intensity_max ≈
+        maximum(record.fittedintensity for record in modelfit.residualrecords)
+    # Level curves. The synthetic peaks are narrow and the noise below the knee grows with I²,
+    # so differences on the flanks mix levels there (see `alkane_variance_level_curves`); the
+    # values are checked from twice the knee upward, where g = 1 and ρ = 0.
+    curves = modelfit.variancefit.levelcurves
+    @test curves.status === :ok == modelfit.qc.levelcurvestatus
+    @test modelfit.model.levels == [class.centre for class in curves.classes if class.used]
+    @test modelfit.qc.levelclasscount == length(modelfit.model.levels) ≥ 20
+    @test all(class -> 100 ≤ class.count, filter(class -> class.used, curves.classes))
+    @test all(class -> !class.used, filter(class -> class.count < 100, curves.classes))
+    above = [class for class in alkanevariancewellfilled(modelfit, 3000)
+        if class.lower ≥ 64truestep]
+    @test length(above) ≥ 6
+    @test all(class -> abs(class.noisefactor - 1) ≤ 0.1, above)
+    @test all(class -> abs(class.rho) ≤ 0.08, above)
+    @test all(class -> abs(class.check - 1) ≤ 0.15, above)
+    @test minimum(class.noisefactor for class in curves.classes if class.used) < 0.5
+    @test isfinite(modelfit.qc.longerlinkcheck)
+    @test varpred(1000truestep, modelfit) ≈
+        modelfit.model.slope * 1000truestep * JuChrom.variance_level_curve(
+            modelfit.model.noisefactor, modelfit.model.levels, 1000.0)
+    proportionalrange = modelfit.variancefit.proportionalrange
+    @test 16truestep ≤ proportionalrange.lower ≤ 32truestep
+    @test proportionalrange.upper > 10_000
+    @test modelfit.qc.proportionalrange == (proportionalrange.lower, proportionalrange.upper)
+    @test all(level -> proportionalrange.lower ≤ level < proportionalrange.upper,
+        modelfit.variancefit.robustslope.bins.intensity)
+    predicted_variances = varpred(raw, modelfit.model)
     @test predicted_variances isa VarianceMassScanMatrix
     @test parent(predicted_variances) === raw
-    @test rawvariances(predicted_variances) ≈ varpred(rawintensities(raw), fit.model)
-    @test rawvariances(varpred(raw, fit)) ≈ rawvariances(predicted_variances)
-    @test varpred(8.0, fit) == varpred(8.0, fit.model)
+    @test rawvariances(predicted_variances) ≈ varpred(rawintensities(raw), modelfit.model)
+    @test rawvariances(varpred(raw, modelfit)) ≈ rawvariances(predicted_variances)
+    @test varpred(8.0, modelfit) == varpred(8.0, modelfit.model)
     @test size(rawvariances(predicted_variances)) == size(rawintensities(raw))
-    @test fit.qc.status === :ok
-    @test fit.qc.accept
-    @test fit.qc.flatrecordcount == length(fit.flatrecords)
-    @test fit.qc.peakrecordcount == length(fit.residualrecords)
-    @test fit.variancefit.model == fit.model
-    @test fit.variancefit.flatvarianceanchor ≈ fit.model.intercept
-    @test fit.variancefit.intensity_offset ≈ fit.model.intensity_offset
-    @test fit.variancefit.robustslope.slope ≈ fit.model.slope
-    @test fit.variancefit.lag1.rho ≈ fit.model.rho_lag1
-    @test fit.variancefit.lag1.source === :flat_nonpeak
-    @test fit.variancefit.lag1.paircount == fit.qc.lag1paircount
-    @test fit.variancefit.lag1.paircount ≤ length(fit.flatrecords) - 1
-    @test !isempty(fit.flatrecords)
-    @test all(record -> record.ladderstep == 0, fit.flatrecords)
-    @test all(record -> !(13 ≤ record.scanindex ≤ 29), fit.flatrecords)
+    @test modelfit.qc.status === :ok
+    @test modelfit.qc.accept
+    @test modelfit.qc.peakrecordcount == length(modelfit.residualrecords)
+    @test modelfit.variancefit.model === modelfit.model
+    @test modelfit.variancefit.readingstep == modelfit.model.readingstep ==
+        modelfit.qc.readingstep
+    @test modelfit.variancefit.robustslope.slope ≈ modelfit.model.slope
+    @test modelfit.qc.differencecount == modelfit.variancefit.robustslope.filteredrecordcount
+    @test modelfit.qc.differencecount ≤ length(modelfit.variancefit.peakdifferences)
+    @test !isempty(modelfit.variancefit.peakdifferences)
+    @test all(record -> record.ladderstep == 8, modelfit.variancefit.peakdifferences)
+    residualat = Dict((record.ionposition, record.scanindex) => record.residual
+        for record in modelfit.residualrecords)
+    @test all(record -> record.difference2 ≈
+        residualat[(record.ionposition, record.scanindex + 1)] -
+        2 * residualat[(record.ionposition, record.scanindex)] +
+        residualat[(record.ionposition, record.scanindex - 1)],
+        modelfit.variancefit.peakdifferences)
+    @test isempty(modelfit.flatrecords)
+    @test modelfit.flatqc.status === :unused
+
+    # A correlation that reaches only the next scan is recovered in every level class. The
+    # slope b comes from one-scan differences and is lowered by the correlation; the noise
+    # factor makes up for it, so the variance b * g stays right. Tolerances are about three
+    # standard errors.
+    linkedfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(merge(
+        syntheticrun,
+        (residualrecords=alkanevariancesyntheticresiduals(rng; b=trueb, knee=32truestep,
+            rho=0.3),),
+    )))
+    @test linkedfit.success
+    linkedclasses = [class for class in alkanevariancewellfilled(linkedfit, 3000)
+        if class.lower ≥ 64truestep]
+    @test length(linkedclasses) ≥ 6
+    @test all(class -> isapprox(class.rho, 0.3; atol=0.08), linkedclasses)
+    @test all(class -> isapprox(linkedfit.model.slope * class.noisefactor, trueb; rtol=0.1),
+        linkedclasses)
+    @test all(class -> abs(class.check - 1) ≤ 0.15, linkedclasses)
+    @test isapprox(rhopred(1000truestep, linkedfit.model), 0.3; atol=0.08)
+    # An AR(1) correlation also reaches two and more scans: the check rises above 1.
+    arfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(merge(
+        syntheticrun,
+        (residualrecords=alkanevariancesyntheticresiduals(rng; b=trueb, knee=32truestep,
+            rho=0.3, ar=true),),
+    )))
+    @test arfit.success
+    arclasses = [class for class in alkanevariancewellfilled(arfit, 3000)
+        if class.lower ≥ 64truestep]
+    @test length(arclasses) ≥ 6
+    @test sum(class.count * class.check for class in arclasses) /
+        sum(class.count for class in arclasses) > 1.04
+
+    # The tiny matrix of the synthetic run has no peak-free baseline: no low-level classes.
+    @test modelfit.qc.lowlevelclasses == 0
+    @test isnan(modelfit.qc.lowlevelupto)
+    @test !occursin("low levels:", fitdisplay)
+    # With a skewed low-level baseline in the run the lowest classes come from it: the curve
+    # from the residuals (variance b · I · I / knee below the knee) is far too low there.
+    lowfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(merge(
+        syntheticrun, (msm=alkanevarianceskewedmsm(rng; pulse=40.0),))))
+    @test lowfit.success
+    @test lowfit.qc.lowlevelclasses ≥ 1
+    @test lowfit.qc.lowlevelupto == lowfit.variancefit.levelcurves.lowlevel.upto
+    @test occursin("low levels:", sprint(io -> show(io, MIME"text/plain"(), lowfit)))
+    @test isapprox(varpred(2.6, lowfit.model), 1.8 + 0.02 * 0.98 * 40^2; rtol=0.25)
+    @test varpred(2.6, lowfit.model) > 2varpred(2.6, modelfit.model)
+    @test varpred(1000.0, lowfit.model) ≈ lowfit.model.slope * 1000 *
+        JuChrom.variance_level_curve(lowfit.model.noisefactor, lowfit.model.levels, 1000.0)
+
+    # Without any class of enough differences the curves stay flat (g = 1, ρ = 0).
+    flatcurves = JuChrom.alkane_variance_level_curves(
+        syntheticrun.residualrecords[1:200], trueb, truestep)
+    @test flatcurves.status === :too_few_differences
+    @test flatcurves.levels == [1.0] && flatcurves.noisefactor == [1.0] && flatcurves.rho == [0.0]
+    @test isnan(flatcurves.check)
+    @test !isempty(flatcurves.classes)
+
+    # Without residual differences at low intensities the range cannot be found.
+    flatfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(merge(
+        syntheticrun,
+        (residualrecords=filter(record -> record.fittedintensity < 2truestep,
+            syntheticrun.residualrecords),),
+    )))
+    @test !flatfit.success
+    @test occursin("consecutive intensity doublings", flatfit.qc.error)
+
+    @test isempty(fit.flatrecords)
+    @test fit.flatqc.status === :unused
     @test fit.excludeladdersteps == Int[]
     @test fit.includedladdersteps == [8]
     @test rawintensities(fit.signal) ≈ rawintensities(signal)
@@ -582,32 +766,20 @@ end
     @test all(record -> record.residual2 ≈ abs2(record.residual), fit.residualrecords)
     @test all(record -> isfinite(record.fittedsignalslope), fit.residualrecords)
 
-    full_window = AlkaneAbundanceWindow(
-        8,
-        firstindex(rawretentions(raw)),
-        result.abundanceinfo.windows[8][1].apexindex,
-        lastindex(rawretentions(raw)),
-        0.0,
-        maximum(result.abundanceinfo.abundances[8]),
-        0.0,
-        0.0,
-        :test,
-        :test,
-    )
-    noflatresult = _alkane_variance_result_with_abundance_window(result, full_window)
-    noflatfit = fitalkanevariancemodel(raw, noflatresult)
-    @test noflatfit isa AlkaneVarianceFit
-    @test !noflatfit.success
-    @test noflatfit.status === :failed
-    @test isnothing(noflatfit.model)
-    @test noflatfit.qc.accept === false
-    @test :variance_model_fit_failed in noflatfit.qc.reasons
-    @test_throws ArgumentError varpred(8.0, noflatfit)
-    @test occursin("model=nothing", sprint(show, noflatfit))
-    noflatdisplay = sprint(io -> show(io, MIME"text/plain"(), noflatfit))
-    @test occursin("success: false", noflatdisplay)
-    @test occursin("status: failed", noflatdisplay)
-    @test occursin("reasons:", noflatdisplay)
+    failedfit = AlkaneVarianceFit(JuChrom.alkane_variance_fit_run_variance_model(
+        merge(prepared, (residualrecords=NamedTuple[],))))
+    @test failedfit isa AlkaneVarianceFit
+    @test !failedfit.success
+    @test failedfit.status === :failed
+    @test isnothing(failedfit.model)
+    @test failedfit.qc.accept === false
+    @test :variance_model_fit_failed in failedfit.qc.reasons
+    @test_throws ArgumentError varpred(8.0, failedfit)
+    @test occursin("model=nothing", sprint(show, failedfit))
+    faileddisplay = sprint(io -> show(io, MIME"text/plain"(), failedfit))
+    @test occursin("success: false", faileddisplay)
+    @test occursin("status: failed", faileddisplay)
+    @test occursin("reasons:", faileddisplay)
 
     excludedrows = [
         (
@@ -621,16 +793,13 @@ end
     displayfit = AlkaneVarianceFit(
         true,
         :ok,
-        fit.model,
+        modelfit.model,
         (
             keptpeakcount=2,
             excludedpeakcount=12,
             peakrecordcount=0,
-            flatrecordcount=0,
-            flatwindowcount=0,
-            flationcount=0,
-            lag1=NaN,
-            lag1paircount=0,
+            differencecount=0,
+            readingstep=NaN,
             robustslope_cv=NaN,
             excludedfraction=12 / 14,
             reasons=(),
@@ -656,7 +825,7 @@ end
         ),
         NamedTuple[],
         NamedTuple[],
-        (windowcount=0, ioncount=0),
+        (status=:unused, recordcount=0),
         nothing,
     )
     displaytext = sprint(io -> show(io, MIME"text/plain"(), displayfit))
@@ -670,8 +839,7 @@ end
     @test JuChrom.alkane_variance_ladder_step_vector(nothing, "steps") == Int[]
     @test JuChrom.alkane_variance_ladder_step_vector(8, "steps") == [8]
 
-    msm, emptyresult = _alkane_variance_entrypoint_inputs()
-    @test !any(JuChrom.alkane_variance_flat_nonpeak_exclusion_mask(emptyresult, 2))
+    msm, emptyresult = alkanevarianceentrypointinputs()
     teststep = JuChrom.AlkaneLadderStep(
         8,
         21.0,
@@ -680,7 +848,7 @@ end
         1.0,
         0.0,
         true,
-        _AlkaneVarianceTestApex(8, nothing),
+        AlkaneVarianceTestApex(8, nothing),
     )
     @test JuChrom.alkane_variance_peak_mzretention_kwargs(result, teststep) ===
         result.apexinfo.settings.mzretentionkwargs
@@ -796,49 +964,187 @@ end
     _, robustscale = JuChrom.alkane_variance_robust_center_scale([1.0, 2.0, 3.0, 100.0])
     @test robustscale > 0
 
-    fallbackrecords = [
-        (mzvalue=100.0, fittedsignal=10.0),
-        (mzvalue=101.0, fittedsignal=20.0),
-    ]
-    fallbackindices, fallbackmzs = JuChrom.alkane_variance_flat_nonpeak_mzindices(
-        raw,
-        fallbackrecords;
-        topn=2,
-        minrecords=10,
+    @test all(JuChrom.alkane_variance_difference_variances((4.0, 4.0, 4.0), 1.0) .≈
+        (8.0, 24.0))
+    @test all(JuChrom.alkane_variance_difference_variances((1.0, 4.0, 9.0), 1.0) .≈
+        (13.0, 26.0))
+    @test all(JuChrom.alkane_variance_difference_variances((0.0, 0.0, 0.0), 1.0) .≈
+        (2.0, 6.0))
+    @test isnan(JuChrom.alkane_variance_mad_variance(Float64[]))
+    @test isnan(JuChrom.alkane_variance_mad_variance([NaN, Inf]))
+    @test JuChrom.alkane_variance_mad_variance([1.0, 2.0, 3.0, 100.0]) ≈
+        abs2(1.482602218505602)
+    stepmsm = MassScanMatrix(
+        [1.0, 2.0, 3.0, 4.0],
+        u"s",
+        [100.0, 101.0, 102.0, 103.0],
+        nothing,
+        [0.0 1.5 0.0 5.0; 0.75 3.0 0.0 0.0; 2.25 0.75 0.0 0.0; 3.0 2.25 0.0 0.0],
+        nothing,
     )
-    @test fallbackindices == [2, 1]
-    @test fallbackmzs == [101.0, 100.0]
+    @test JuChrom.alkane_variance_reading_step(stepmsm) == 0.75
+    # Readings cut off below a threshold of 20 or 40 counts: the step is still one count.
+    thresholdmsm = MassScanMatrix(
+        [1.0, 2.0, 3.0, 4.0],
+        u"s",
+        [100.0, 101.0],
+        nothing,
+        [0.0 40.0; 20.0 0.0; 21.0 41.0; 23.0 0.0],
+        nothing,
+    )
+    @test JuChrom.alkane_variance_reading_step(thresholdmsm) == 1.0
+    @test_throws ArgumentError JuChrom.alkane_variance_reading_step(MassScanMatrix(
+        [1.0, 2.0], u"s", [100.0], nothing, zeros(2, 1), nothing))
+    @test_throws ArgumentError JuChrom.alkane_variance_reading_step(MassScanMatrix(
+        [1.0, 2.0], u"s", [100.0, 101.0], nothing, [3.0 0.0; 3.0 7.0], nothing))
 
-    fewlag = JuChrom.alkane_variance_lag1_autocorrelation(NamedTuple[], offsetmodel)
-    @test fewlag.status === :too_few_pairs
-    lagrecords = [
+    # Uncorrelated noise with variance b * max(I, q) along peaks of very different heights: the
+    # estimators recover the proportional range and b.
+    rng = Random.MersenneTwister(20261230)
+    differencerecords(y, level) = [
         (
-            runindex=1,
-            ladderstep=0,
-            mzindex=1,
-            scanindex=index,
-            residual=Float64(index),
-            fittedintensity=1.0,
+            level=(level[t - 1] + level[t] + level[t + 1]) / 3,
+            levels=(level[t - 1], level[t], level[t + 1]),
+            slope2=0.0,
+            difference1=y[t + 1] - y[t],
+            difference2=y[t + 1] - 2 * y[t] + y[t - 1],
         )
-        for index in 1:5
+        for t in 2:(length(y) - 1)
     ]
-    trimmedlag = JuChrom.alkane_variance_lag1_autocorrelation(
-        lagrecords,
-        JuChrom.LinearObservedIntensityVarianceModel(1.0, 0.0, 0.0, 10.0, 0.0);
-        trim_fraction=0.49,
+    trueb, truestep = 8.0, 0.75
+    profile = exp.(-0.5 .* abs2.(((1:41) .- 21) ./ 3))
+    heights = exp.(range(log(100.0), log(100_000.0); length=20_000))
+    peaklevel = 20.0 .+ vcat((height .* profile for height in heights)...)
+    peaknoise = sqrt.(trueb .* max.(peaklevel, truestep)) .* randn(rng, length(peaklevel))
+    syntheticpeaks = differencerecords(peaknoise, peaklevel)
+    proportional = JuChrom.alkane_variance_proportional_range(syntheticpeaks, truestep)
+    @test proportional.lower ≤ minimum(peaklevel)
+    @test proportional.upper ≥ maximum(peaklevel) / 4
+    @test length(proportional.records) ≥ 0.99 * length(syntheticpeaks)
+    @test proportional.chosen == eachindex(proportional.groupstarts)
+    @test all(value -> abs(value / median(proportional.perunitvariance) - 1) ≤ 0.2,
+        proportional.perunitvariance)
+    @test_throws ArgumentError JuChrom.alkane_variance_proportional_range(
+        syntheticpeaks[1:50], truestep)
+    @test_throws ArgumentError JuChrom.alkane_variance_proportional_range(
+        [record for record in syntheticpeaks if record.level < 40.0], truestep)
+    selection = JuChrom.alkane_variance_select_peak_differences(proportional.records)
+    @test selection.filteredrecordcount == length(proportional.records)
+    syntheticfit = JuChrom.alkane_variance_fit_proportional_model(
+        selection,
+        truestep;
+        intensity_max=maximum(peaklevel),
     )
-    @test trimmedlag.status === :too_few_pairs_after_trimming
-    oklag = JuChrom.alkane_variance_lag1_autocorrelation(
-        lagrecords,
-        JuChrom.LinearObservedIntensityVarianceModel(1.0, 0.0, 0.0, 10.0, 0.0);
-        trim_fraction=0.0,
+    @test isapprox(syntheticfit.model.slope, trueb; rtol=0.02)
+    @test syntheticfit.model.readingstep == truestep
+    @test syntheticfit.model.intensity_max == maximum(peaklevel)
+    @test syntheticfit.robustslope.nbins == 24
+    @test varpred(0.0, syntheticfit.model) ≈ syntheticfit.model.slope * truestep
+    @test varpred(1000.0, syntheticfit.model) ≈ syntheticfit.model.slope * 1000
+    @test_throws ArgumentError JuChrom.alkane_variance_fit_proportional_model(
+        merge(selection, (records=selection.records[1:2],)),
+        truestep;
+        intensity_max=1.0,
     )
-    @test oklag.status === :ok
-    @test oklag.source === :flat_nonpeak
-    @test oklag.paircount == 4
-    @test oklag.tracecount == 1
-    @test oklag.trim_fraction == 0.0
-    @test oklag.rho ≈ 40 / sqrt(30 * 54)
+    @test_throws ArgumentError JuChrom.alkane_variance_fit_proportional_model(
+        selection,
+        0.0;
+        intensity_max=1.0,
+    )
+    @test_throws ArgumentError JuChrom.alkane_variance_select_peak_differences(NamedTuple[])
+
+    # Plain proportional model: b * max(I, q), no correlation.
+    proportionalmodel = ProportionalIntensityVarianceModel(4.0, 0.5, 0.0, 100.0)
+    @test proportionalmodel.levels == [1.0]
+    @test proportionalmodel.noisefactor == [1.0]
+    @test proportionalmodel.rho == [0.0]
+    @test varpred(10.0, proportionalmodel) == 40.0
+    @test varpred(0.25, proportionalmodel) == 2.0
+    @test varpred(-1.0, proportionalmodel) == 2.0
+    @test varpred(3, proportionalmodel) == 12.0
+    @test varpred([0.0, 10.0], proportionalmodel) == [2.0, 40.0]
+    @test varpred.([0.0, 10.0], proportionalmodel) == [2.0, 40.0]
+    @test varpred(10.0, proportionalmodel; varfloor=50.0) == 50.0
+    @test varpred(NaN, proportionalmodel; varfloor=1.0) == 1.0
+    @test_throws ArgumentError varpred(101.0, proportionalmodel; extrapolation=:throw)
+    @test_throws ArgumentError varpred([-1.0, 101.0], proportionalmodel; extrapolation=:throw)
+    @test_throws ArgumentError varpred(8.0, proportionalmodel; extrapolation=:unknown)
+    @test_logs (:warn, r"outside the calibrated range") varpred(
+        101.0, proportionalmodel; extrapolation=:warn)
+    @test isempty(JuChrom.alkane_variance_calibration_range_values([8.0u"pA"], proportionalmodel))
+    @test rawvariances(varpred(alkanevariancestepmsm(0.75; largest=10.0), proportionalmodel)) ==
+        [3.0 6.0; 6.0 9.0; 40.0 3.0]
+    @test rhopred(10.0, proportionalmodel) == 0.0
+    @test occursin("variance(I)", sprint(io -> show(io, MIME"text/plain"(), proportionalmodel)))
+    @test occursin("levelclasses=1", sprint(show, proportionalmodel))
+
+    # Level curves: g and ρ at the class centres (in reading steps), interpolated linearly in
+    # log2 of the level between them and kept beyond the outer centres.
+    curvemodel = ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 1000.0, [2.0, 8.0, 32.0], [0.5, 1.5, 1.0], [-0.1, 0.4, 0.0])
+    @test varpred(0.0, curvemodel) == 4.0 * 0.5 * 0.5
+    @test varpred(1.0, curvemodel) == 4.0 * 0.5 * 1.0
+    @test varpred(2.0, curvemodel) ≈ 4.0 * (0.5 + 0.5 * 1.0) * 2.0
+    @test varpred(4.0, curvemodel) ≈ 4.0 * 1.5 * 4.0
+    @test varpred(8.0, curvemodel) ≈ 4.0 * 1.25 * 8.0
+    @test varpred(16.0, curvemodel) == 4.0 * 1.0 * 16.0
+    @test varpred(500.0, curvemodel) == 4.0 * 1.0 * 500.0
+    @test rhopred(0.0, curvemodel) == -0.1
+    @test rhopred(2.0, curvemodel) ≈ 0.15
+    @test rhopred(4.0, curvemodel) ≈ 0.4
+    @test rhopred([8.0, 100.0], curvemodel) ≈ [0.2, 0.0]
+    @test rhopred(NaN, curvemodel) == -0.1
+    curvemsm = MassScanMatrix([1.0, 2.0, 3.0], u"s", [100.0, 101.0], nothing,
+        [1.0 4.0; 3.0 4.0; 100.0 4.0], nothing)
+    curverho = rhopred(curvemsm, curvemodel)
+    @test size(curverho) == (3, 2)
+    @test curverho[:, 2] ≈ [0.4, 0.4, 0.0]
+    @test curverho[1, 1] ≈ rhopred(2.0, curvemodel)
+    @test curverho[2, 1] ≈ rhopred(51.5, curvemodel)
+    @test curverho[3, 1] == 0.0
+    @test rawvariances(varpred(curvemsm, curvemodel)) ≈ varpred(rawintensities(curvemsm), curvemodel)
+    curvedisplay = sprint(io -> show(io, MIME"text/plain"(), curvemodel))
+    @test occursin("level classes: 3", curvedisplay)
+    @test occursin("noise factor g: 0.5 to 1.5", curvedisplay)
+    @test occursin("lag-1 correlation ρ: -0.1 to 0.4", curvedisplay)
+
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(4.0, 0.0, 0.0, 100.0)
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(-4.0, 0.5, 0.0, 100.0)
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(4.0, 0.5, 10.0, 1.0)
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(4.0, 0.5, 0.0, Inf)
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(4.0, 0.5, 0.0, 100.0, Float64[])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [1.0, 2.0], [1.0], [0.0, 0.0])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [2.0, 1.0])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [0.0, 1.0])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [1.0], [0.0])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [1.0], [1.0], [0.6])
+    @test_throws ArgumentError ProportionalIntensityVarianceModel(
+        4.0, 0.5, 0.0, 100.0, [1.0], [1.0], [NaN])
+
+    unitproportionalmodel = ProportionalIntensityVarianceModel(
+        4.0u"pA", 0.5u"pA", 0.0, 100.0, [2.0, 8.0], [0.5, 1.0], [0.0, 0.2])
+    @test varpred(8.0u"pA", unitproportionalmodel) ≈ 4.0 * 1.0 * 8.0 * u"pA^2"
+    @test varpred(0.1u"pA", unitproportionalmodel) == 4.0 * 0.5 * 0.5 * u"pA^2"
+    @test varpred(8000.0u"fA", unitproportionalmodel) ≈ 4.0 * 1.0 * 8.0 * u"pA^2"
+    @test rhopred(4.0u"pA", unitproportionalmodel) ≈ 0.2
+    @test_throws ArgumentError varpred(101.0u"pA", unitproportionalmodel; extrapolation=:throw)
+    @test varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0) == 3.0u"pA^2"
+    @test varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0u"pA^2") == 3.0u"pA^2"
+    @test_throws Unitful.DimensionError varpred(0.1u"pA", unitproportionalmodel; varfloor=3.0u"s")
+    unitmsm = MassScanMatrix([1.0, 2.0]u"s", [100.0], reshape([8.0, 0.0], 2, 1)u"pA")
+    @test rawvariances(varpred(unitmsm, ProportionalIntensityVarianceModel(
+        4.0u"pA", 0.5u"pA", 0.0, 100.0))) == [32.0; 2.0;;]
+    @test rhopred(unitmsm, unitproportionalmodel) ≈ [rhopred(4.25u"pA", unitproportionalmodel); 0.0;;]
+    @test_throws ArgumentError rhopred(curvemsm, unitproportionalmodel)
+    @test_throws Unitful.DimensionError ProportionalIntensityVarianceModel(
+        4.0u"pA", 0.5, 0.0, 100.0)
+    @test_throws Unitful.DimensionError ProportionalIntensityVarianceModel(
+        4.0u"pA", 0.5u"s", 0.0, 100.0)
 
     @test isnan(JuChrom.alkane_variance_peak_fitted_signal_slope(
         merge(peakinput, (retentionscale=NaN,)),
@@ -942,7 +1248,7 @@ end
     @test broad_bandwidth > narrow_bandwidth
 
     twoionfit = fitalkanevariancemodel(raw, result; fitioncount=2)
-    @test twoionfit.success
+    @test twoionfit.settings.fitioncount == 2
     twoioninput = twoionfit.peakinputs[8]
     @test twoioninput.fitionpositions == [1, 2]
     @test twoioninput.fitionmask == [true, true, false]

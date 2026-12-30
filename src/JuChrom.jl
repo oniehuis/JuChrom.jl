@@ -50,7 +50,6 @@ include("core/baseline/arpls.jl")
 include("core/convert/mscanmatrix.jl")
 include("core/convert/mzchrom.jl")
 include("core/variances/countvariances.jl")
-include("core/variances/serialcorrelation.jl")
 include("core/variances/alkaneladder/containers.jl")
 include("core/variances/alkaneladder/apply.jl")
 include("core/scan_timing/mz_retention.jl")
@@ -150,7 +149,7 @@ export defaultalkanestandard
 export findclosest
 export fitmap
 export fitalkanevariancemodel
-export LinearObservedIntensityVarianceModel
+export ProportionalIntensityVarianceModel
 export gapalign
 export indextrim
 export indextrim!
@@ -222,6 +221,7 @@ export unimodalfit_apexsearch
 export uniquemzvalues
 export user
 export varpred
+export rhopred
 export varianceunit
 export variances
 export whiten
