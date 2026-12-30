@@ -11,19 +11,21 @@
         peakslope::Real=0.5,
         zerothreshold::Real=1e-8,
         zerofractionthreshold::Real=0.2,
-        zeroweight::Real=0.01
+        zeroweight::Real=0.01,
+        positions=nothing
     ) -> Vector{Float64}
 
-    arpls(msm::MassScanMatrix; keywords...) -> MassScanMatrix
+    arpls(msm::MassScanMatrix; spacing::Symbol=:index, keywords...) -> MassScanMatrix
     arpls(vmsm::AbstractVarianceMassScanMatrix; keywords...) -> MassScanMatrix
 
 Estimate an arPLS baseline using asymmetrically reweighted penalized least-squares
 smoothing, following the approach in Baek et al. (2015).
 
-For a vector, `intensities` is treated as a signal sampled on an equally spaced grid, 
-and the fitted baseline is returned. For a `MassScanMatrix`, one independent baseline is 
-fitted for each m/z channel; retention coordinates, axes, units, and metadata are copied 
-to the returned matrix, but the retention coordinates are not used in the estimate.
+For a vector, `intensities` is treated as a signal sampled on an equally spaced grid
+unless `positions` are given, and the fitted baseline is returned. For a
+`MassScanMatrix`, one independent baseline is fitted for each m/z channel; retention
+coordinates, axes, units, and metadata are copied to the returned matrix. The retention
+coordinates are used in the estimate only with `spacing=:retention`.
 
 The returned `MassScanMatrix` is a derived baseline estimate, not acquired signal data:
 its intensity matrix contains fitted baseline values on the same retention-by-m/z grid as
@@ -47,9 +49,27 @@ implementation:
 - can clip fitted baseline values to be nonnegative after each smoothing solve;
 - exposes the logistic peak threshold and transition slope as keywords rather than
   fixing them in the weighting formula;
+- can penalize the second derivative with respect to the scan positions instead of
+  the second difference between consecutive scans, for unevenly spaced scans.
 
 `λ` specifies the smoothness penalty, with higher values enforcing smoother baselines
-and lower values allowing shorter-scale baseline drift.
+and lower values allowing shorter-scale baseline drift. By default, the penalty is the
+sum of squared second differences between consecutive points, so `λ` refers to the
+scan index and its effect depends on how densely the signal is sampled.
+
+`positions` specifies the coordinate of each point, as finite, strictly increasing
+plain numbers (strip units first). The penalty then uses second divided differences,
+which approximate the second derivative with respect to `positions`, so the baseline
+bends according to distances along that coordinate rather than scan counts. This
+matters for unevenly spaced scans, for example after a retention-index
+transformation. `λ` then has the units of `positions` to the fourth power, and
+`λ^(1/4)` is a smoothing length in those units; at unit fit weight, this length is
+the same everywhere along the coordinate. Fit weights still shorten or lengthen it
+locally by the factor `weight^(-1/4)`, which includes precision weights from
+`variances`. For equally spaced positions with spacing `h`, `λ * h^4` with positions
+gives the same baseline as `λ` without. For a `MassScanMatrix`, `spacing=:retention`
+uses the raw retention values in the matrix's retention unit as positions, and the
+default `spacing=:index` uses the scan index.
 
 `ratio` specifies the relative weight-change tolerance for convergence. At each
 iteration, the arPLS weights are updated from their previous values; the iteration
@@ -84,8 +104,10 @@ are treated as real observations and are not downweighted.
 # Examples
 ```julia
 estimated_baseline = arpls(intensities; λ=1e5)
+baseline_on_positions = arpls(intensities; λ=1e4, positions=retentionindices)
 baseline_matrix = arpls(msm; variances=variance_matrix)
 baseline_from_vmsm = arpls(vmsm)
+baseline_on_retention = arpls(vmsm_ri; λ=1e4, spacing=:retention)
 ```
 
 # References
@@ -104,15 +126,19 @@ function arpls(
     peakslope::Real=0.5,
     zerothreshold::Real=1e-8,
     zerofractionthreshold::Real=0.2,
-    zeroweight::Real=0.01
+    zeroweight::Real=0.01,
+    positions=nothing
     ) where {T1<:Real, T2<:Real, T3<:Integer}
 
     validatearplsargs(
         intensities, λ, ratio, maxiter, peakthreshold, peakslope,
         zerothreshold, zerofractionthreshold, zeroweight, variancefloor)
+    validatearplspositions(positions, length(intensities))
     varianceweights = arplsvarianceweights(variances, length(intensities), variancefloor)
+    penalty = isnothing(positions) ?
+        arplspenalty(length(intensities)) : arplspenalty(positions)
     arplsfit(
-        intensities, λ * arplspenalty(length(intensities)), ratio, maxiter,
+        intensities, λ * penalty, ratio, maxiter,
         nonnegative, varianceweights.residualscales, varianceweights.precisionweights,
         peakthreshold, peakslope, zerothreshold, zerofractionthreshold, zeroweight)
 end
@@ -129,7 +155,8 @@ function arpls(
     peakslope::Real=0.5,
     zerothreshold::Real=1e-8,
     zerofractionthreshold::Real=0.2,
-    zeroweight::Real=0.01
+    zeroweight::Real=0.01,
+    spacing::Symbol=:index
     ) where {T1<:Real, T2<:Real, T3<:Integer}
 
     baselines = zeros(Float64, scancount(msm), mzcount(msm))
@@ -146,7 +173,15 @@ function arpls(
             ArgumentError("variances must have the same size as intensities"))
     end
 
-    penalty = λ * arplspenalty(scancount(msm))
+    spacing in (:index, :retention) || throw(
+        ArgumentError("spacing must be :index or :retention, got :$spacing"))
+    penalty = if spacing == :index
+        λ * arplspenalty(scancount(msm))
+    else
+        positions = rawretentions(msm)
+        validatearplspositions(positions, scancount(msm))
+        λ * arplspenalty(positions)
+    end
     mzs = rawmzvalues(msm)
     @threads :dynamic for i in axes(ints, 2)
         varianceweights = isnothing(variances) ?
@@ -195,6 +230,41 @@ function arplspenalty(n::Integer)
 
     D = sparse(rows, cols, vals, n - 2, n)
     D' * D
+end
+
+function arplspenalty(positions::AbstractVector{<:Real})
+    n = length(positions)
+    x = Float64.(positions)
+    rows = Int[]
+    cols = Int[]
+    vals = Float64[]
+
+    for i in 1:(n - 2)
+        left = x[i + 1] - x[i]
+        right = x[i + 2] - x[i + 1]
+        leftcoefficient = 2 / (left * (left + right))
+        rightcoefficient = 2 / (right * (left + right))
+        centrecoefficient = -(leftcoefficient + rightcoefficient)
+        push!(rows, i); push!(cols, i); push!(vals, leftcoefficient)
+        push!(rows, i); push!(cols, i + 1); push!(vals, centrecoefficient)
+        push!(rows, i); push!(cols, i + 2); push!(vals, rightcoefficient)
+    end
+
+    D = sparse(rows, cols, vals, n - 2, n)
+    D' * D
+end
+
+function validatearplspositions(positions, n::Integer)
+    isnothing(positions) && return nothing
+
+    positions isa AbstractVector{<:Real} || throw(ArgumentError(
+        "positions must be a vector of plain real numbers (strip units first)"))
+    length(positions) == n || throw(
+        ArgumentError("positions must have the same length as intensities"))
+    all(isfinite, positions) || throw(ArgumentError("All positions must be finite"))
+    all(>(0), diff(positions)) ||
+        throw(ArgumentError("positions must be strictly increasing"))
+    nothing
 end
 
 function validatearplsargs(

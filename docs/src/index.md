@@ -210,8 +210,9 @@ nothing # hide
 ![](ri_tic.svg)
 
 ```@example 1
-# Estimate a smooth baseline on the mapped data
-baseline = arpls(vmsm_ri)
+# Estimate a smooth baseline on the mapped data; the penalty follows the retention
+# index, whose scans are unevenly spaced (smoothing length λ^(1/4) = 10 index units)
+baseline = arpls(vmsm_ri; λ=1e4, spacing=:retention)
 
 # Subtract the baseline from the mapped data
 signal = subtractbaseline(vmsm_ri, baseline)
